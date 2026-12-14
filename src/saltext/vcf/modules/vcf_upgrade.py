@@ -305,7 +305,11 @@ def create_upgrade(
     dry_run=False,
     **kwargs,
 ):
-    """Ensure one upgrade creation. Direct-mode SDDC Manager creation starts execution.
+    """Ensure one upgrade creation.
+
+    Direct-mode creation can start an SDDC Manager or vCenter upgrade. When a
+    server rejects a vCenter draft and draft mode was not explicitly requested,
+    this function runs prechecks and can create a direct upgrade, starting it.
 
     CLI Example:
 

@@ -17,6 +17,7 @@ from saltext.vcf.clients.vcf_upgrade import SUCCESS_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
 from saltext.vcf.clients.vcf_upgrade import _component
 from saltext.vcf.clients.vcf_upgrade import _id
+from saltext.vcf.clients.vcf_upgrade import _precheck_issue_summary
 from saltext.vcf.clients.vcf_upgrade import _version
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
@@ -224,10 +225,8 @@ class VcfUpgradeOrchestrator:
             False,
         )
         if result.get("failed"):
-            names = [
-                i["validationName"] for i in result.get("issues", []) if i.get("validationName")
-            ]
-            raise CommandExecutionError(f"Precheck failed ({check}): {', '.join(names)}")
+            detail = _precheck_issue_summary(result.get("issues"))
+            raise CommandExecutionError(f"Precheck failed ({check}): {detail}")
         return changed
 
     @staticmethod
@@ -254,6 +253,16 @@ class VcfUpgradeOrchestrator:
         status = remote.get("status") if remote else None
         uid = remote["id"] if remote else None
         if remote:
+            if ctype == "VCENTER" and spec.get("draft_mode") is False:
+                if status == "DRAFT":
+                    raise CommandExecutionError(
+                        f"VCENTER upgrade {uid} is a draft; draft_mode=False conflicts with "
+                        "the existing upgrade"
+                    )
+                if status == "PENDING" and stage == "precheck":
+                    raise CommandExecutionError(
+                        f"VCENTER upgrade {uid} is pending; cannot confirm its precheck state"
+                    )
             self.provider.validate_recovered_options(remote, spec["payload"])
             result["upgradeId"] = uid
             if status in SUCCESS_UPGRADE:
@@ -276,7 +285,9 @@ class VcfUpgradeOrchestrator:
                 image_type="PATCH",
             )
             result["changed"] = downloaded["changed"]
-            if ctype == "SDDC_MANAGER":
+            if ctype == "SDDC_MANAGER" or (
+                ctype == "VCENTER" and spec.get("draft_mode") is False
+            ):
                 result["changed"] |= self._precheck(None, plan, ctype, life)
                 if stage == "precheck":
                     return dict(result, status="PRECHECK_COMPLETED")
@@ -298,22 +309,74 @@ class VcfUpgradeOrchestrator:
                     **options,
                 )
             except (SddcConnectionError, SddcHttpError) as exc:
-                if isinstance(exc, SddcHttpError) and exc.status_code not in TRANSIENT_HTTP:
-                    raise
-                recovered = self.provider.find_upgrade(
-                    plan["domainId"], plan["bundleId"], ctype, options
-                )
-                if not recovered:
-                    raise CommandExecutionError(
-                        "Creation outcome unknown; inspect SDDC Manager tasks before retrying"
-                    ) from exc
-                return self._component(spec, plan, recovered, life, stage, create_only)
+                # VCF 9.0 and some later server configurations reject vCenter
+                # drafts. Only this explicit rejection establishes that creation
+                # did not start; network errors and other 400s must not trigger
+                # a direct submission. An explicit draft request remains binding.
+                if (
+                    ctype == "VCENTER"
+                    and spec.get("draft_mode") is None
+                    and isinstance(exc, SddcHttpError)
+                    and exc.status_code == 400
+                    and exc.error_code == "UPGRADE_SPEC_DRAFT_NOT_SUPPORTED"
+                ):
+                    result["changed"] |= self._precheck(None, plan, ctype, life)
+                    # Direct creation starts the upgrade, so the separate
+                    # precheck stage must stop before submitting it.
+                    if stage == "precheck":
+                        return dict(result, status="PRECHECK_COMPLETED")
+                    recovered = self.provider.find_upgrade(
+                        plan["domainId"], plan["bundleId"], ctype, options
+                    )
+                    if recovered:
+                        return self._component(spec, plan, recovered, life, stage, create_only)
+                    self.provider.ensure_resource_idle(plan["domainId"])
+                    try:
+                        created = self.provider.create_upgrade(
+                            domain_id=plan["domainId"],
+                            bundle_id=plan["bundleId"],
+                            target_version=plan["targetVersion"],
+                            component_type=ctype,
+                            draft_mode=False,
+                            schedule_for_later=spec.get("schedule_for_later", False),
+                            scheduled_timestamp=spec.get("scheduled_timestamp"),
+                            **options,
+                        )
+                    except (SddcConnectionError, SddcHttpError) as direct_exc:
+                        if (
+                            isinstance(direct_exc, SddcHttpError)
+                            and direct_exc.status_code not in TRANSIENT_HTTP
+                        ):
+                            raise
+                        recovered = self.provider.find_upgrade(
+                            plan["domainId"], plan["bundleId"], ctype, options
+                        )
+                        if not recovered:
+                            raise CommandExecutionError(
+                                "Creation outcome unknown; inspect SDDC Manager tasks before retrying"
+                            ) from direct_exc
+                        return self._component(spec, plan, recovered, life, stage, create_only)
+                else:
+                    if isinstance(exc, SddcHttpError) and exc.status_code not in TRANSIENT_HTTP:
+                        raise
+                    recovered = self.provider.find_upgrade(
+                        plan["domainId"], plan["bundleId"], ctype, options
+                    )
+                    if not recovered:
+                        raise CommandExecutionError(
+                            "Creation outcome unknown; inspect SDDC Manager tasks before retrying"
+                        ) from exc
+                    return self._component(spec, plan, recovered, life, stage, create_only)
             uid = created["upgradeId"]
             result.update(changed=True, upgradeId=uid, draftModeUsed=created["draftModeUsed"])
             status = "PENDING" if created["draftModeUsed"] else "IN_PROGRESS"
         if create_only:
             return result
-        if status in {"DRAFT", "PENDING"} and ctype != "SDDC_MANAGER":
+        if (
+            status in {"DRAFT", "PENDING"}
+            and ctype != "SDDC_MANAGER"
+            and spec.get("draft_mode") is not False
+        ):
             self.provider.wait_draft(
                 uid, life["precheck_timeout_seconds"], life["poll_interval_seconds"]
             )
@@ -377,15 +440,29 @@ class VcfUpgradeOrchestrator:
             spec["target_version"] = target or None
             spec["domain_id"] = spec.get("domain_id") or domain_id
             draft = spec.get("draft_mode")
-            if draft is not None and boolean(draft) != (spec["type"] != "SDDC_MANAGER"):
+            if draft is not None:
+                spec["draft_mode"] = draft = boolean(draft)
+            if (
+                draft is not None
+                and spec["type"] != "VCENTER"
+                and draft != (spec["type"] != "SDDC_MANAGER")
+            ):
                 raise CommandExecutionError(
-                    "SDDC_MANAGER requires direct mode; other components require drafts"
+                    "SDDC_MANAGER requires direct mode; NSX, HCX and HOST require drafts"
                 )
             if boolean(spec.get("schedule_for_later", False)) and not spec.get(
                 "scheduled_timestamp"
             ):
                 raise CommandExecutionError("scheduled_timestamp is required")
-            options = spec.get("options") or {}
+            options = dict(spec.get("options") or {})
+            if spec["type"] == "VCENTER" and "vcenter_upgrade_mechanism" in options:
+                # Older formulas and pillars supplied a fixed mechanism. Ignore it
+                # so SDDC Manager can choose for the current and target versions.
+                options.pop("vcenter_upgrade_mechanism")
+                self.log.warning(
+                    "Ignoring legacy vcenter_upgrade_mechanism; SDDC Manager selects the path"
+                )
+            spec["options"] = options
             reserved = {
                 "domain_id",
                 "bundle_id",

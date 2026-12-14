@@ -4,6 +4,7 @@ import ipaddress
 import logging
 import re
 import time
+from urllib.parse import urlsplit
 
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
@@ -94,6 +95,24 @@ def _id(value, name):
     if not value or not re.fullmatch(r"[A-Za-z0-9_.:-]+", str(value)):
         raise CommandExecutionError(f"A valid {name} is required")
     return str(value)
+
+
+def _precheck_issue_summary(issues):
+    """Describe named findings using the severity and importance reported by SDDC Manager."""
+    findings = []
+    for issue in issues or []:
+        name = issue.get("validationName")
+        if not name:
+            continue
+        severity = str(issue.get("severity") or "ERROR").upper()
+        importance = issue.get("importanceLevel")
+        label = f"severity={severity}"
+        if importance:
+            label += f", importance={importance}"
+        finding = f"{name} ({label})"
+        if finding not in findings:
+            findings.append(finding)
+    return "; ".join(findings) if findings else "inspect get_precheck_status"
 
 
 class VcfUpgradeProvider:
@@ -457,10 +476,9 @@ class VcfUpgradeProvider:
         nsx_edge_only_upgrade=False,
         nsx_host_clusters_upgrade_parallel=False,
         nsx_edge_clusters_upgrade_parallel=False,
-        vcenter_upgrade_mechanism="InPlace",
-        vcenter_appliance_size="MEDIUM",
-        vcenter_appliance_storage_size="REGULAR",
-        vcenter_network_mode="AUTOMATIC",
+        vcenter_appliance_size=None,
+        vcenter_appliance_storage_size=None,
+        vcenter_network_mode=None,
         vcenter_temporary_ip=None,
         vcenter_temporary_subnet_mask=None,
         vcenter_temporary_gateway=None,
@@ -476,8 +494,8 @@ class VcfUpgradeProvider:
         esx_quick_patch_mode="AUTO",
     ):
         if _component(component_type) == "NSX_EDGE":
-            # Datapath (Edge) phase only. VCF 9.0+ rejects isEdgeOnlyUpgrade=true, so the
-            # management plane is skipped via isMpUpgrade=false instead.
+            # In the newer phase-based API, select datapath without the management plane.
+            # The VCF 9.0 API has different Edge-only semantics and needs its own handling.
             nsx_mp_upgrade = False
             nsx_datapath_appliance_upgrade = True
             nsx_edge_only_upgrade = False
@@ -493,8 +511,10 @@ class VcfUpgradeProvider:
         draft_mode = boolean(draft_mode, "draft_mode")
         if component_type == "SDDC_MANAGER" and draft_mode:
             raise CommandExecutionError("SDDC_MANAGER does not support draft mode")
-        if component_type != "SDDC_MANAGER" and not draft_mode:
-            raise CommandExecutionError("NSX, VCENTER and HOST require draft mode and prechecks")
+        # VCF 9.0 can reject vCenter drafts; direct creation starts the upgrade, so
+        # the orchestrator must run its precheck before submitting this payload.
+        if component_type not in {"SDDC_MANAGER", "VCENTER"} and not draft_mode:
+            raise CommandExecutionError("NSX and HOST require draft mode and prechecks")
         if schedule_for_later and not scheduled_timestamp:
             raise CommandExecutionError(
                 "scheduled_timestamp is required when schedule_for_later=true"
@@ -510,10 +530,9 @@ class VcfUpgradeProvider:
             if (cluster.get("domain") or {}).get("id") != domain_id:
                 raise CommandExecutionError("HOST cluster does not belong to the selected domain")
         if component_type == "VCENTER":
-            if vcenter_upgrade_mechanism not in {"InPlace", "ReducedDowntimeMigration"}:
-                raise CommandExecutionError("Unsupported vcenter_upgrade_mechanism")
-            vcenter_network_mode = str(vcenter_network_mode).upper()
-            if vcenter_network_mode not in {"AUTOMATIC", "STATIC"}:
+            if vcenter_network_mode is not None:
+                vcenter_network_mode = str(vcenter_network_mode).upper()
+            if vcenter_network_mode not in {None, "AUTOMATIC", "STATIC"}:
                 raise CommandExecutionError(
                     "vcenter_network_mode must be AUTOMATIC (DHCP) or STATIC"
                 )
@@ -599,12 +618,17 @@ class VcfUpgradeProvider:
                 }
             ]
         elif component_type == "VCENTER":
-            v = {"resourceId": domain_id, "upgradeMechanism": vcenter_upgrade_mechanism}
-            if vcenter_upgrade_mechanism == "ReducedDowntimeMigration":
-                v["targetVcenterAppliance"] = {
-                    "applianceSize": vcenter_appliance_size,
-                    "storageSize": vcenter_appliance_storage_size,
-                }
+            # SDDC Manager selects the supported mechanism from the installed
+            # vCenter version and this bundle's target. VCF 9.0 also has a legacy
+            # migration path when mechanism discovery is disabled.
+            v = {"resourceId": domain_id}
+            if vcenter_appliance_size or vcenter_appliance_storage_size:
+                v["targetVcenterAppliance"] = {}
+                if vcenter_appliance_size:
+                    v["targetVcenterAppliance"]["applianceSize"] = vcenter_appliance_size
+                if vcenter_appliance_storage_size:
+                    v["targetVcenterAppliance"]["storageSize"] = vcenter_appliance_storage_size
+            if vcenter_network_mode is not None:
                 v["temporaryNetwork"] = {"networkMode": vcenter_network_mode}
                 if vcenter_network_mode == "STATIC":
                     v["temporaryNetwork"].update(
@@ -614,7 +638,8 @@ class VcfUpgradeProvider:
                             "gateway": vcenter_temporary_gateway,
                         }
                     )
-            payload["vcenterUpgradeUserInputSpecs"] = [v]
+            if len(v) > 1:
+                payload["vcenterUpgradeUserInputSpecs"] = [v]
 
         return payload
 
@@ -686,6 +711,23 @@ class VcfUpgradeProvider:
 
     def upgrade_status(self, upgrade_id):
         return self.client.get(f"/v1/upgrades/{_id(upgrade_id, 'upgrade_id')}")
+
+    def _is_vcf_90_manager(self):
+        """Use the manager version, not the bundle version, for API compatibility."""
+        managers = self.client.elements("/v1/sddc-managers")
+        host = urlsplit(self.client.base_url).hostname or ""
+        matching = [
+            manager
+            for manager in managers
+            if str(manager.get("fqdn") or "").rstrip(".").lower() == host.rstrip(".").lower()
+        ]
+        # An IP address or DNS alias need not appear as the inventory FQDN. A
+        # single manager is unambiguous; do not guess when inventory has several.
+        if not matching and len(managers) == 1:
+            matching = managers
+        if len(matching) != 1 or not matching[0].get("version"):
+            raise CommandExecutionError("Cannot determine SDDC Manager API version for NSX upgrade")
+        return _version(matching[0]["version"])[0][:2] == (9, 0)
 
     def ensure_resource_idle(self, resource_id):
         """Reject overlapping submissions while SDDC Manager reports work on the resource."""
@@ -785,7 +827,29 @@ class VcfUpgradeProvider:
                     and boolean(options.get("nsx_edge_only_upgrade", False)),
                 }
                 if not all(isinstance(phase.get(k), bool) for k in expected):
-                    raise CommandExecutionError(f"Cannot confirm NSX phase for upgrade {uid}")
+                    # The 9.0 API has no MP/datapath flags. Its non-Edge-only,
+                    # non-parallel, unscoped workflow includes NSX Manager. Accept it
+                    # only when it completed on a confirmed 9.0 manager; missing fields
+                    # on newer releases or active work do not prove the phase.
+                    legacy_full = (
+                        component_type == "NSX_T_MANAGER"
+                        and boolean(options.get("nsx_mp_upgrade", True))
+                        and not boolean(options.get("nsx_edge_only_upgrade", False))
+                        and detail.get("status") in SUCCESS_UPGRADE
+                        and phase.get("isEdgeOnlyUpgrade") is False
+                        and phase.get("isHostClustersUpgradeParallel") is False
+                        and phase.get("isEdgeClustersUpgradeParallel") is False
+                        and "isMpUpgrade" not in phase
+                        and "isDatapathApplianceUpgrade" not in phase
+                        and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
+                        and not nsx.get("nsxtHostClusterUpgradeSpecs")
+                        and self._is_vcf_90_manager()
+                    )
+                    if not legacy_full:
+                        raise CommandExecutionError(f"Cannot confirm NSX phase for upgrade {uid}")
+                    detail = dict(detail, _legacy_full_nsx_upgrade=True)
+                    matches[uid] = dict(detail, id=uid)
+                    continue
                 if (
                     any(phase[k] != v for k, v in expected.items())
                     or nsx.get("nsxtEdgeClusterUpgradeSpecs")
@@ -813,6 +877,16 @@ class VcfUpgradeProvider:
             expected.pop("resourceId")  # matched through resourceUpgradeSpecs
             confirm(upgrade.get("vcenterUpgradeUserInputSpec"), expected, "vCenter options")
         if payload.get("nsxtUpgradeUserInputSpecs"):
+            if upgrade.get("_legacy_full_nsx_upgrade"):
+                # The 9.0 response cannot echo the newer phase flags. Verify the
+                # NSX identity instead, after find_upgrade has established the
+                # completed legacy workflow, bundle, and domain.
+                confirm(
+                    (upgrade.get("nsxtUpgradeUserInputSpec") or {}).get("nsxtId"),
+                    payload["nsxtUpgradeUserInputSpecs"][0]["nsxtId"],
+                    "NSX identity",
+                )
+                return
             confirm(
                 upgrade.get("nsxtUpgradeUserInputSpec"),
                 payload["nsxtUpgradeUserInputSpecs"][0],
@@ -1073,7 +1147,10 @@ class VcfUpgradeProvider:
                         "severity": severity,
                         "resource": resource_hint,
                         "validationName": ctx.get("validationName"),
+                        "importanceLevel": ctx.get("importanceLevel"),
+                        "validationStatus": ctx.get("validationStatus"),
                         "message": node.get("message"),
+                        "remediationMessage": node.get("remediationMessage"),
                     }
                 )
         notes = node.get("notifications")
@@ -1085,7 +1162,10 @@ class VcfUpgradeProvider:
                             "severity": n.get("severity"),
                             "resource": resource_hint,
                             "validationName": ctx.get("validationName"),
+                            "importanceLevel": ctx.get("importanceLevel"),
+                            "validationStatus": ctx.get("validationStatus"),
                             "message": n.get("message"),
+                            "remediationMessage": n.get("remediationMessage"),
                         }
                     )
         else:
@@ -1140,13 +1220,8 @@ class VcfUpgradeProvider:
             )
             if last.get("isFinished"):
                 if last.get("failed") and fail_on_error:
-                    names = [
-                        i["validationName"]
-                        for i in last.get("issues") or []
-                        if i.get("validationName")
-                    ]
-                    detail = f": {', '.join(names)}" if names else "; inspect get_precheck_status"
-                    raise CommandExecutionError(f"VCF precheck {check_set_id} failed{detail}")
+                    detail = _precheck_issue_summary(last.get("issues"))
+                    raise CommandExecutionError(f"VCF precheck {check_set_id} failed: {detail}")
                 return last
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for VCF precheck {check_set_id}")

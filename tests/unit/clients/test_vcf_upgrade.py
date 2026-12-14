@@ -57,6 +57,7 @@ def test_http_error_reports_whitelisted_api_message_without_secrets():
         obj.post("/v1/upgrades", {"password": "secret"})
     text = str(err.value)
     assert "HTTP 400" in text and "UPGRADE_EXISTS" in text and "draft 1" in text
+    assert err.value.error_code == "UPGRADE_EXISTS"
     assert "secret" not in text and "ignored" not in text
 
 
@@ -243,9 +244,7 @@ def test_create_payloads(provider, component):
     elif component == "NSX_T_MANAGER":
         assert payload["nsxtUpgradeUserInputSpecs"][0]["nsxtId"] == "nsx.test"
     elif component == "VCENTER":
-        assert payload["vcenterUpgradeUserInputSpecs"] == [
-            {"resourceId": "domain-1", "upgradeMechanism": "InPlace"}
-        ]
+        assert "vcenterUpgradeUserInputSpecs" not in payload
     else:
         assert (
             payload["resourceUpgradeSpecs"][0]["personalitySpec"]["personalityId"]
@@ -259,7 +258,6 @@ def _rdu_payload(provider, **options):
         "bundle-1",
         "9.1.0-123",
         "VCENTER",
-        vcenter_upgrade_mechanism="ReducedDowntimeMigration",
         **options,
     )["vcenterUpgradeUserInputSpecs"][0]["temporaryNetwork"]
 
@@ -280,8 +278,38 @@ def test_vcenter_rdu_static_network_payload(provider):
     }
 
 
+@pytest.mark.parametrize("target", ["9.0.0.0.24755230", "9.1.0.0.25762940"])
+def test_vcenter_mechanism_is_selected_by_sddc_manager(provider, target):
+    payload = provider.build_upgrade_payload("domain-1", "bundle-1", target, "VCENTER")
+    assert "vcenterUpgradeUserInputSpecs" not in payload
+    # A resumed upgrade may report any server-selected mechanism.
+    provider.validate_recovered_options(
+        {"id": "u", "vcenterUpgradeUserInputSpec": {"upgradeMechanism": "Migration"}},
+        payload,
+    )
+
+
+def test_vcenter_legacy_mechanism_setting_does_not_override_server(workflow):
+    orch, provider = workflow
+    options = {"vcenter_upgrade_mechanism": "InPlace"}
+    orch.sequence([{"type": "VCENTER", "options": options}], "9.0.0-123", stage="validate")
+    assert "vcenter_upgrade_mechanism" not in provider.build_upgrade_payload.call_args.kwargs
+    assert options == {"vcenter_upgrade_mechanism": "InPlace"}
+
+
+def test_vcenter_network_options_do_not_override_server_mechanism(provider):
+    payload = provider.build_upgrade_payload(
+        "domain-1", "bundle-1", "9.0.0.0.24755230", "VCENTER",
+        vcenter_network_mode="STATIC", vcenter_temporary_ip="10.0.0.5",
+        vcenter_temporary_subnet_mask="255.255.255.0", vcenter_temporary_gateway="10.0.0.1",
+    )
+    assert "upgradeMechanism" not in payload["vcenterUpgradeUserInputSpecs"][0]
+
+
 def test_vcenter_rdu_automatic_network_payload(provider):
-    assert _rdu_payload(provider) == {"networkMode": "AUTOMATIC"}
+    assert _rdu_payload(provider, vcenter_network_mode="AUTOMATIC") == {
+        "networkMode": "AUTOMATIC"
+    }
 
 
 @pytest.mark.parametrize(
@@ -459,6 +487,66 @@ def test_info_error_codes_do_not_fail_a_successful_precheck(provider):
     }
     result = provider.wait_precheck("run-1", timeout=1, interval=0.01)
     assert result["failed"] is False and result["issues"] == []
+
+
+def test_precheck_reports_importance_and_severity_for_each_finding(provider):
+    provider.client.get.return_value = {
+        "status": "COMPLETED_WITH_SUCCESS",
+        "validationResult": {
+            "errorCode": "aggregate",
+            "context": {"severity": "ERROR"},
+            "nestedErrors": [
+                {
+                    "errorCode": "backup.error",
+                    "context": {
+                        "severity": "ERROR",
+                        "importanceLevel": "CRITICAL",
+                        "validationName": "vCenter backup",
+                        "validationStatus": "VALIDATION_FAILED",
+                    },
+                    "message": "Backup missing",
+                    "remediationMessage": "Perform a backup",
+                },
+                {
+                    "errorCode": "bundle.warning",
+                    "context": {
+                        "severity": "WARNING",
+                        "importanceLevel": "WARNING",
+                        "validationName": "Upgrade bundle validation",
+                    },
+                },
+            ],
+        },
+    }
+    result = provider.precheck_status("run-1")
+    backup = next(i for i in result["issues"] if i.get("validationName") == "vCenter backup")
+    assert backup["importanceLevel"] == "CRITICAL"
+    assert backup["validationStatus"] == "VALIDATION_FAILED"
+    assert backup["remediationMessage"] == "Perform a backup"
+    with pytest.raises(ERROR) as exc:
+        provider.wait_precheck("run-1", timeout=1, interval=0.01)
+    assert "vCenter backup (severity=ERROR, importance=CRITICAL)" in str(exc.value)
+    assert "Upgrade bundle validation (severity=WARNING, importance=WARNING)" in str(exc.value)
+
+
+def test_orchestrator_precheck_failure_distinguishes_warnings(workflow):
+    orch, provider = workflow
+    provider.wait_precheck.return_value = {
+        "failed": True,
+        "issues": [
+            {"severity": "ERROR", "importanceLevel": "CRITICAL", "validationName": "backup"},
+            {"severity": "WARNING", "importanceLevel": "WARNING", "validationName": "bundle"},
+        ],
+    }
+    with pytest.raises(ERROR) as exc:
+        orch._precheck(
+            None,
+            {"domainId": "d", "bundleId": "b"},
+            "VCENTER",
+            {"precheck_timeout_seconds": 10, "poll_interval_seconds": 1},
+        )
+    assert "backup (severity=ERROR, importance=CRITICAL)" in str(exc.value)
+    assert "bundle (severity=WARNING, importance=WARNING)" in str(exc.value)
 
 
 def test_error_severity_error_code_still_fails(provider):
@@ -1191,6 +1279,129 @@ def test_upgrade_step_alone_still_prechecks_first(workflow):
     _stage(orch, "VCENTER", "upgrade")
     obj.start_precheck.assert_called_once()
     obj.execute_upgrade.assert_called_once()
+
+
+def test_vcenter_rejected_draft_precheck_does_not_start_upgrade(workflow):
+    orch, obj = workflow
+    obj.create_upgrade.side_effect = transport.SddcHttpError(
+        "POST", "/v1/upgrades", 400, error_code="UPGRADE_SPEC_DRAFT_NOT_SUPPORTED"
+    )
+    result = _stage(orch, "VCENTER", "precheck")
+    assert result["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
+    assert obj.create_upgrade.call_count == 1
+    assert obj.create_upgrade.call_args.kwargs["draft_mode"] is None
+    obj.start_precheck.assert_called_once_with(None, "domain-1", "bundle-1", "VCENTER")
+    obj.execute_upgrade.assert_not_called()
+
+
+def test_vcenter_rejected_draft_runs_precheck_before_direct_creation(workflow):
+    orch, obj = workflow
+    obj.create_upgrade.side_effect = [
+        transport.SddcHttpError(
+            "POST", "/v1/upgrades", 400, error_code="UPGRADE_SPEC_DRAFT_NOT_SUPPORTED"
+        ),
+        {"upgradeId": "upgrade-1", "draftModeUsed": False},
+    ]
+    result = _stage(orch, "VCENTER", "upgrade")
+    assert result["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
+    assert obj.create_upgrade.call_count == 2
+    assert obj.create_upgrade.call_args.kwargs["draft_mode"] is False
+    obj.start_precheck.assert_called_once_with(None, "domain-1", "bundle-1", "VCENTER")
+    obj.execute_upgrade.assert_not_called()
+    obj.wait_upgrade.assert_called_once()
+
+
+def test_vcenter_draft_rejection_does_not_fallback_when_explicit(workflow):
+    orch, obj = workflow
+    obj.create_upgrade.side_effect = transport.SddcHttpError(
+        "POST", "/v1/upgrades", 400, error_code="UPGRADE_SPEC_DRAFT_NOT_SUPPORTED"
+    )
+    with pytest.raises(transport.SddcHttpError):
+        orch.sequence([{"type": "VCENTER", "draft_mode": True}], "9.1.0-123")
+    obj.start_precheck.assert_not_called()
+    assert obj.create_upgrade.call_count == 1
+
+
+def test_vcenter_other_bad_request_never_falls_back(workflow):
+    orch, obj = workflow
+    obj.create_upgrade.side_effect = transport.SddcHttpError(
+        "POST", "/v1/upgrades", 400, error_code="INVALID_UPGRADE_SPEC"
+    )
+    with pytest.raises(transport.SddcHttpError):
+        _stage(orch, "VCENTER", "precheck")
+    obj.start_precheck.assert_not_called()
+    assert obj.create_upgrade.call_count == 1
+
+
+def test_vcenter_direct_precheck_failure_never_starts_upgrade(workflow):
+    orch, obj = workflow
+    obj.wait_precheck.return_value = {"failed": True, "issues": []}
+    with pytest.raises(ERROR, match="Precheck failed"):
+        orch.sequence([{"type": "VCENTER", "draft_mode": False}], "9.1.0-123")
+    obj.create_upgrade.assert_not_called()
+
+
+def test_vcenter_draft_rejection_precheck_failure_never_starts_direct_upgrade(workflow):
+    orch, obj = workflow
+    obj.create_upgrade.side_effect = transport.SddcHttpError(
+        "POST", "/v1/upgrades", 400, error_code="UPGRADE_SPEC_DRAFT_NOT_SUPPORTED"
+    )
+    obj.wait_precheck.return_value = {"failed": True, "issues": []}
+    with pytest.raises(ERROR, match="Precheck failed"):
+        _stage(orch, "VCENTER", "upgrade")
+    assert obj.create_upgrade.call_count == 1
+    obj.execute_upgrade.assert_not_called()
+
+
+def test_vcenter_direct_mode_string_false_still_runs_precheck(workflow):
+    orch, obj = workflow
+    orch.sequence([{"type": "VCENTER", "draft_mode": "false"}], "9.1.0-123", stage="precheck")
+    obj.start_precheck.assert_called_once_with(None, "domain-1", "bundle-1", "VCENTER")
+    obj.create_upgrade.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["precheck", "upgrade", "all"])
+def test_vcenter_direct_mode_rejects_existing_draft(workflow, stage):
+    orch, obj = workflow
+    obj.find_upgrade.return_value = {"id": "draft-1", "status": "DRAFT"}
+    with pytest.raises(ERROR, match="draft_mode=False conflicts"):
+        orch.sequence([{"type": "VCENTER", "draft_mode": False}], "9.1.0-123", stage=stage)
+    obj.start_precheck.assert_not_called()
+    obj.execute_upgrade.assert_not_called()
+    obj.wait_upgrade.assert_not_called()
+
+
+def test_vcenter_direct_mode_pending_cannot_claim_precheck_passed(workflow):
+    orch, obj = workflow
+    obj.find_upgrade.return_value = {"id": "pending-1", "status": "PENDING"}
+    with pytest.raises(ERROR, match="cannot confirm its precheck state"):
+        orch.sequence([{"type": "VCENTER", "draft_mode": False}], "9.1.0-123", stage="precheck")
+    obj.start_precheck.assert_not_called()
+
+
+@pytest.mark.parametrize("host", ["192.0.2.1", "alias.test"])
+def test_legacy_manager_version_accepts_alias_for_one_manager(provider, host):
+    provider.client.base_url = f"https://{host}:443"
+    provider.client.elements.return_value = [{"fqdn": "manager.test", "version": "9.0.0.0.123"}]
+    assert provider._is_vcf_90_manager() is True
+
+
+def test_legacy_manager_version_rejects_ambiguous_alias(provider):
+    provider.client.base_url = "https://alias.test"
+    provider.client.elements.return_value = [
+        {"fqdn": "manager1.test", "version": "9.0.0.0.123"},
+        {"fqdn": "manager2.test", "version": "9.1.0.0.456"},
+    ]
+    with pytest.raises(ERROR, match="Cannot determine SDDC Manager API version"):
+        provider._is_vcf_90_manager()
+
+
+def test_legacy_manager_version_prefers_exact_match_in_multiple_managers(provider):
+    provider.client.elements.return_value = [
+        {"fqdn": "manager.test", "version": "9.0.0.0.123"},
+        {"fqdn": "other.test", "version": "9.1.0.0.456"},
+    ]
+    assert provider._is_vcf_90_manager() is True
 
 
 def test_unknown_stage_rejected(workflow):
@@ -1946,6 +2157,68 @@ def test_missing_nsx_phase_blocks_submission(provider):
         provider.find_upgrade("domain-1", "bundle-1", "NSX_T_MANAGER", {})
 
 
+@pytest.mark.parametrize(
+    "status,manager_version,accepted",
+    [
+        ("COMPLETED_WITH_SUCCESS", "9.0.0.0.24703748", True),
+        ("INPROGRESS", "9.0.0.0.24703748", False),
+        ("COMPLETED_WITH_SUCCESS", "9.1.0.0.12345678", False),
+    ],
+)
+def test_legacy_nsx_full_upgrade_recovery(provider, status, manager_version, accepted):
+    detail = {
+        "id": "upgrade-1",
+        "bundleId": "bundle-1",
+        "status": status,
+        "resourceType": "DOMAIN",
+        "resourceUpgradeSpecs": [{"resourceId": "domain-1"}],
+        "nsxtUpgradeUserInputSpec": {
+            "nsxtId": "nsx.test",
+            "nsxtEdgeClusterUpgradeSpecs": [],
+            "nsxtHostClusterUpgradeSpecs": [],
+            "nsxtUpgradeOptions": {
+                "isEdgeOnlyUpgrade": False,
+                "isHostClustersUpgradeParallel": False,
+                "isEdgeClustersUpgradeParallel": False,
+            },
+        },
+    }
+    provider.client.elements.side_effect = [
+        [detail], [], [{"fqdn": "manager.test", "version": manager_version}]
+    ]
+    provider.client.get.return_value = detail
+    if not accepted:
+        with pytest.raises(ERROR, match="Cannot confirm NSX phase"):
+            provider.find_upgrade("domain-1", "bundle-1", "NSX_T_MANAGER", {})
+        return
+    recovered = provider.find_upgrade("domain-1", "bundle-1", "NSX_T_MANAGER", {})
+    assert recovered["id"] == "upgrade-1"
+    payload = {"nsxtUpgradeUserInputSpecs": [{"nsxtId": "nsx.test"}]}
+    provider.validate_recovered_options(recovered, payload)
+    payload["nsxtUpgradeUserInputSpecs"][0]["nsxtId"] = "other.test"
+    with pytest.raises(ERROR, match="NSX identity"):
+        provider.validate_recovered_options(recovered, payload)
+
+
+def test_legacy_completed_nsx_does_not_submit_an_upgrade(workflow):
+    orch, provider = workflow
+    remote = {
+        "id": "upgrade-1",
+        "status": "COMPLETED_WITH_SUCCESS",
+        "_legacy_full_nsx_upgrade": True,
+        "nsxtUpgradeUserInputSpec": {"nsxtId": "nsx.test"},
+    }
+    provider.find_upgrade.return_value = remote
+    provider.build_upgrade_payload.return_value = {
+        "nsxtUpgradeUserInputSpecs": [{"nsxtId": "nsx.test"}]
+    }
+    result = orch.sequence(["NSX_T_MANAGER"], "9.1.0-123", stage="all")
+    assert result["changed"] is False
+    assert result["data"]["sequence"][0]["status"] == "COMPLETED"
+    provider.create_upgrade.assert_not_called()
+    provider.execute_upgrade.assert_not_called()
+
+
 def test_find_precheck_correlates_upgrade_resource_and_target(provider):
     target = "9.1.0.0-456"
     resource = {"type": "VCENTER", "domainId": "d", "targetVersion": target}
@@ -2013,7 +2286,6 @@ def test_recovered_vcenter_draft_requires_requested_network(provider):
         "b",
         "9.1.0-123",
         "VCENTER",
-        vcenter_upgrade_mechanism="ReducedDowntimeMigration",
         vcenter_network_mode="STATIC",
         vcenter_temporary_ip="10.1.2.3",
         vcenter_temporary_gateway="10.1.2.1",

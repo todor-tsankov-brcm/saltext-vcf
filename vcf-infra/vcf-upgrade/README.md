@@ -75,6 +75,11 @@ For `SDDC_MANAGER`, creating the upgrade starts it, so `precheck` stops after it
 cluster's inventory verification. The HOST state runs the same steps internally for
 each cluster discovered at runtime.
 
+Some SDDC Manager versions or configurations do not support vCenter drafts. If SDDC Manager
+explicitly rejects a vCenter draft as unsupported, the precheck runs without a draft; the upgrade
+step rechecks the results before creating the direct upgrade. An explicitly requested draft
+continues to fail if the server does not support it.
+
 ## Rerun and skipping
 
 Rerun the same state to resume. SDDC Manager supplies the current progress for each component and HOST cluster. The run
