@@ -242,6 +242,13 @@ def test_download_patch_payload(provider):
 
 @pytest.mark.parametrize("component", ["SDDC_MANAGER", "NSX_T_MANAGER", "VCENTER", "HOST"])
 def test_create_payloads(provider, component):
+    provider.client.elements.return_value = [
+        {
+            "resource": {"resourceId": "domain-1", "type": "DOMAIN"},
+            "bundleId": "bundle-1",
+            "status": "AVAILABLE",
+        }
+    ]
     provider.client.get.side_effect = lambda path: (
         {"domain": {"id": "domain-1"}}
         if "clusters" in path
@@ -976,7 +983,7 @@ def test_missing_target_fails_even_with_skip(workflow):
 
 
 @pytest.mark.parametrize("target", ["9.1.0-123", "latest"])
-def test_run_sequence_inherits_shared_target(workflow, monkeypatch, target):
+def test_run_sequence_uses_component_targets(workflow, monkeypatch, target):
     orch, provider = workflow
     monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
     monkeypatch.setattr(
@@ -984,9 +991,9 @@ def test_run_sequence_inherits_shared_target(workflow, monkeypatch, target):
         "_u",
         lambda: {
             "domain_id": "domain-1",
-            "target_version": target,
+            "target_release": "9.1.0.0",
             "sequence": [
-                {"type": "SDDC_MANAGER", "schedule_for_later": False},
+                {"type": "SDDC_MANAGER", "target_version": target, "schedule_for_later": False},
                 {"type": "VCENTER", "target_version": "9.2.0-456", "schedule_for_later": False},
             ],
         },
@@ -999,20 +1006,22 @@ def test_run_sequence_inherits_shared_target(workflow, monkeypatch, target):
     provider.create_upgrade.assert_not_called()
 
 
-def test_expanded_host_clusters_inherit_shared_target(workflow):
+def test_expanded_host_clusters_use_component_target(workflow):
     orch, _ = workflow
     expanded = orch._expand(
-        [
-            {
-                "type": "HOST",
-                "clusters": [
-                    {"cluster_id": cluster, "personality_id": "image-1"}
-                    for cluster in ("cluster-1", "cluster-2")
-                ],
-            }
-        ],
-        "9.1.0-123",
-        "domain-1",
+        _approved_components(
+            [
+                {
+                    "type": "HOST",
+                    "clusters": [
+                        {"cluster_id": cluster, "personality_id": "image-1"}
+                        for cluster in ("cluster-1", "cluster-2")
+                    ],
+                }
+            ],
+            "9.1.0-123",
+        ),
+        domain_id="domain-1",
     )
     assert [entry["target_version"] for entry in expanded] == ["9.1.0-123", "9.1.0-123"]
 
@@ -1484,7 +1493,7 @@ def test_draft_component_runs_as_separate_steps(workflow):
 def test_report_needs_explicit_domain_and_live_inventory(workflow):
     orch, provider = workflow
     with pytest.raises(ERROR, match="domain_id"):
-        orch.sequence(["VCENTER"], "9.1.0-123", stage="report")
+        orch.sequence(_approved_components(["VCENTER"], "9.1.0-123"), stage="report")
     provider.resolve_upgrade_resource.side_effect = ERROR("unreachable")
     with pytest.raises(ERROR, match="unreachable"):
         _stage(orch, "VCENTER", "report")
@@ -1674,8 +1683,7 @@ def test_sequence_runs_in_fixed_component_order(workflow):
     host = {"type": "HOST", "options": {"cluster_id": "c1", "personality_id": "p1"}}
     expanded = orch._expand(
         _approved_components([host, "VCENTER", "NSX_T_MANAGER", "SDDC_MANAGER"], "9.1.0-123"),
-        None,
-        "domain-1",
+        domain_id="domain-1",
     )
     assert [spec["type"] for spec in expanded] == [
         "SDDC_MANAGER",
@@ -1699,8 +1707,7 @@ def test_same_type_entries_keep_their_given_order(workflow):
             },
             {"type": "SDDC_MANAGER", "target_version": "9.1.0-123"},
         ],
-        None,
-        "domain-1",
+        domain_id="domain-1",
     )
     assert [spec["name"] for spec in expanded] == ["SDDC_MANAGER", "HOST:c2", "HOST:c1"]
 
@@ -1760,14 +1767,18 @@ def test_all_sequence_specs_validated_before_creation(workflow):
 def test_host_expansion_discards_display_name_and_keeps_cluster_identity(workflow):
     orch, _obj = workflow
     result = orch._expand(
-        [
-            {
-                "type": "HOST",
-                "clusters": [{"name": "friendly", "cluster_id": "c-1", "personality_id": "p-1"}],
-            }
-        ],
-        "9.1.0-123",
-        "domain-1",
+        _approved_components(
+            [
+                {
+                    "type": "HOST",
+                    "clusters": [
+                        {"name": "friendly", "cluster_id": "c-1", "personality_id": "p-1"}
+                    ],
+                }
+            ],
+            "9.1.0-123",
+        ),
+        domain_id="domain-1",
     )
     assert result[0]["name"] == "HOST:c-1"
     assert "name" not in result[0]["options"]
@@ -1816,12 +1827,14 @@ def test_execution_run_is_wired_to_workflow(monkeypatch, workflow):
         execution,
         "_u",
         lambda: {
-            "target_version": "9.1.0-123",
+            "target_release": "9.1.0.0",
             "domain_id": "domain-1",
             "schedule_for_later": False,
         },
     )
-    assert execution.run(component_type="SDDC_MANAGER")["changed"] is True
+    assert (
+        execution.run(component_type="SDDC_MANAGER", target_version="9.1.0-123")["changed"] is True
+    )
     obj.create_upgrade.assert_called_once()
 
 
@@ -1895,6 +1908,19 @@ class SimulatedSddc:
                                 "fqdn": "manager.test",
                                 "version": "9.1.0.0-456",
                             }
+                        ]
+                    }
+                )
+            if path == "/v1/system/upgradables":
+                return response(
+                    data={
+                        "elements": [
+                            {
+                                "bundleId": ctype,
+                                "resource": {"resourceId": "domain-1", "type": "DOMAIN"},
+                                "status": "AVAILABLE",
+                            }
+                            for ctype in self.components
                         ]
                     }
                 )
@@ -2154,14 +2180,14 @@ def test_standalone_draft_creation_and_execution_accept_shared_domain_name(workf
     provider.client.elements.return_value = [{"id": "d1", "name": "workload"}]
     provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
     monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
-    monkeypatch.setattr(
-        execution, "_u", lambda: {"domain_name": "workload", "target_version": "9.1.0-123"}
-    )
-    execution.create_upgrade("VCENTER")
+    monkeypatch.setattr(execution, "_u", lambda: {"domain_name": "workload"})
+    execution.create_upgrade("VCENTER", target_version="9.1.0-123")
     assert provider.create_upgrade.call_args.kwargs["domain_id"] == "d1"
 
     provider.find_upgrade.return_value = {"id": "upgrade-1", "status": "DRAFT"}
-    execution.execute_upgrade("upgrade-1", schedule_for_later=False, component_type="VCENTER")
+    execution.execute_upgrade(
+        "upgrade-1", schedule_for_later=False, component_type="VCENTER", target_version="9.1.0-123"
+    )
     provider.start_precheck.assert_called_once_with(
         "upgrade-1", "d1", "bundle-1", "VCENTER", resource_id="resource-1"
     )
@@ -2298,7 +2324,7 @@ def test_native_pillar_and_profile_configuration(monkeypatch):
                         }
                     }
                 },
-                "vcf_upgrade": {"target_version": "9.1.0-123"},
+                "vcf_upgrade": {"target_release": "9.1.0.0"},
             }
         },
         "cachedir": "/tmp/salt-cache",
@@ -2306,7 +2332,7 @@ def test_native_pillar_and_profile_configuration(monkeypatch):
     monkeypatch.setattr(execution, "__opts__", opts, raising=False)
     assert execution._provider().client.base_url == "https://default.test:443"
     assert execution._provider(profile="other").client.base_url == "https://other.test:8443"
-    assert execution._u()["target_version"] == "9.1.0-123"
+    assert execution._u()["target_release"] == "9.1.0.0"
     assert execution._orch().provider.client.base_url
 
 
@@ -2865,7 +2891,7 @@ def test_incomplete_upgrade_sequence_does_not_write(workflow, entries, domain, m
     orch, provider = workflow
     provider.sync_depot = Mock()
     with pytest.raises(ERROR, match=match):
-        orch.sequence(entries, "9.1.0-999", domain, sync_depot=True)
+        orch.sequence(entries, domain_id=domain, sync_depot=True)
     provider.sync_depot.assert_not_called()
     provider.start_precheck.assert_not_called()
     provider.create_upgrade.assert_not_called()
@@ -2921,7 +2947,11 @@ def test_past_scheduled_upgrade_can_resume_but_cannot_submit(workflow):
 @pytest.mark.parametrize("stage", ["precheck", "validate"])
 def test_nonexecuting_stages_allow_omitted_timing(workflow, stage):
     orch, provider = workflow
-    orch.sequence([{"type": "SDDC_MANAGER"}], "9.1.0-123", "domain-1", stage=stage)
+    orch.sequence(
+        _approved_components([{"type": "SDDC_MANAGER"}], "9.1.0-123"),
+        domain_id="domain-1",
+        stage=stage,
+    )
     provider.create_upgrade.assert_not_called()
     provider.execute_upgrade.assert_not_called()
 
@@ -2993,12 +3023,13 @@ def test_component_sls_preserves_explicit_target_and_immediate_execution(
                 "vcf-upgrade/map.jinja": "{% set cfg = config %}{% set by_type = entries %}",
                 "vcf-upgrade/component.jinja": (root / "component.jinja").read_text(),
                 "vcf-upgrade/vcenter.sls": (root / "vcenter.sls").read_text(),
+                "vcf-upgrade/domain-release.sls": (root / "domain-release.sls").read_text(),
             }
         )
     )
     rendered = environment.get_template("vcf-upgrade/vcenter.sls").render(
         config={
-            "target_version": None,
+            "target_release": "9.1.0.0",
             "profile": None,
             **pillar,
         },
@@ -3019,8 +3050,7 @@ def test_component_sls_preserves_explicit_target_and_immediate_execution(
     assert details == f"Domain: {domain_id or domain_name} | Target: {target}"
 
 
-@pytest.mark.parametrize("target", ["9.1.0-123", "latest"])
-def test_component_sls_inherits_shared_target_in_multi_component_sequence(target):
+def test_component_sls_does_not_inherit_domain_release():
     root = Path(__file__).resolve().parents[3] / "vcf-infra" / "vcf-upgrade"
     environment = jinja2.Environment(
         loader=jinja2.DictLoader(
@@ -3028,11 +3058,12 @@ def test_component_sls_inherits_shared_target_in_multi_component_sequence(target
                 "vcf-upgrade/map.jinja": "{% set cfg = config %}{% set by_type = entries %}",
                 "vcf-upgrade/component.jinja": (root / "component.jinja").read_text(),
                 "vcf-upgrade/vcenter.sls": (root / "vcenter.sls").read_text(),
+                "vcf-upgrade/domain-release.sls": (root / "domain-release.sls").read_text(),
             }
         )
     )
     rendered = environment.get_template("vcf-upgrade/vcenter.sls").render(
-        config={"target_version": target, "profile": None},
+        config={"target_release": "9.1.0.0", "profile": None},
         entries={"SDDC_MANAGER": [{"type": "SDDC_MANAGER"}], "VCENTER": [{}]},
         opts={"id": "test-minion"},
         salt={"saltutil.running": lambda: []},
@@ -3040,7 +3071,7 @@ def test_component_sls_inherits_shared_target_in_multi_component_sequence(target
     upgrade = yaml.safe_load(rendered)["vcf-upgrade-vcenter-upgrade"][
         "vcf_upgrade.component_upgraded"
     ]
-    assert {"target_version": target} in upgrade
+    assert {"target_version": None} in upgrade
 
 
 def _formula_environment(upgrade):
@@ -3062,6 +3093,7 @@ def _formula_environment(upgrade):
                 "vcf-upgrade/map.jinja": source,
                 "vcf-upgrade/component.jinja": (root / "component.jinja").read_text(),
                 "vcf-upgrade/vcenter.sls": (root / "vcenter.sls").read_text(),
+                "vcf-upgrade/domain-release.sls": (root / "domain-release.sls").read_text(),
             }
         ),
     )
@@ -3082,39 +3114,415 @@ def _formula_environment(upgrade):
     }
 
 
-@pytest.mark.parametrize(
-    "upgrade,expected,target",
-    [
-        ({}, {component: 1 for component in orchestration.COMPONENT_ORDER}, "latest"),
-        ({"component_type": "VCENTER"}, {"VCENTER": 1}, "latest"),
-        (
-            {"sequence": [{"type": "SDDC_MANAGER"}, {"type": "VCENTER"}]},
-            {"SDDC_MANAGER": 1, "VCENTER": 1},
-            "latest",
-        ),
-        (
-            {"component_type": "VCENTER", "target_version": "9.1.0-123"},
-            {"VCENTER": 1},
-            "9.1.0-123",
-        ),
-        (
-            {
-                "target_version": "9.1.0-123",
-                "sequence": [{"type": "VCENTER", "target_version": "9.2.0-456"}],
-            },
-            {"VCENTER": 1},
-            "9.2.0-456",
-        ),
-    ],
-)
-def test_formula_preserves_default_sequence_and_target_overrides(upgrade, expected, target):
-    environment, context = _formula_environment(upgrade)
-    rendered = environment.from_string(
-        '{% from "vcf-upgrade/map.jinja" import by_type with context %}{{ by_type | tojson }}'
-    ).render(**context)
-    assert {key: len(entries) for key, entries in json.loads(rendered).items()} == expected
+@pytest.mark.parametrize("target", ["9.1.0-123", "latest"])
+def test_formula_component_targets_and_domain_release_are_separate(target):
+    environment, context = _formula_environment(
+        {
+            "domain_name": "workload",
+            "target_release": "9.1.0.0",
+            "sequence": [{"type": "VCENTER", "target_version": target}],
+        }
+    )
     rendered = environment.get_template("vcf-upgrade/vcenter.sls").render(**context)
     arguments = yaml.safe_load(rendered)["vcf-upgrade-vcenter-upgrade"][
         "vcf_upgrade.component_upgraded"
     ]
     assert {"target_version": target} in arguments
+    assert not any("target_release" in arg for arg in arguments)
+    release = yaml.safe_load(
+        environment.get_template("vcf-upgrade/domain-release.sls").render(**context)
+    )
+    assert {"target_release": "9.1.0.0"} in release["vcf-upgrade-domain-release"][
+        "vcf_upgrade.domain_release_prepared"
+    ]
+
+
+def test_formula_defaults_do_not_select_implicit_targets():
+    environment, context = _formula_environment({})
+    rendered = environment.get_template("vcf-upgrade/vcenter.sls").render(**context)
+    arguments = yaml.safe_load(rendered)["vcf-upgrade-vcenter-upgrade"][
+        "vcf_upgrade.component_upgraded"
+    ]
+    assert {"target_version": None} in arguments
+
+
+@pytest.fixture
+def release_provider(provider):
+    """A domain with no selected release and one NSX association."""
+    saved = {
+        "domainId": "domain-1",
+        "targetVersion": "",
+        "targetSddcManagerVersion": "",
+        "targetVxRailVersion": "",
+        "patches": [],
+        "isCustomizedBom": False,
+    }
+    domain = {"id": "domain-1", "nsxtCluster": {"id": "nsx-1"}}
+    nsx = {"id": "nsx-1", "isShared": True, "domains": [{"id": "domain-1"}]}
+    validation = {
+        "id": "validation-1",
+        "executionStatus": "COMPLETED",
+        "resultStatus": "SUCCEEDED",
+        "validationChecks": [{"name": "compatibility", "resultStatus": "SUCCEEDED"}],
+    }
+
+    def get(path):
+        routes = {
+            "/v1/releases/domains/domain-1": saved,
+            "/v1/domains/domain-1": domain,
+            "/v1/nsxt-clusters/nsx-1": nsx,
+            "/v1/releases/domains/validations/validation-1": validation,
+        }
+        return deepcopy(routes[path])
+
+    def patch(path, body, **kwargs):
+        assert path == "/v1/releases/domains/domain-1"
+        assert kwargs == {"expected": (200,)}
+        saved.update(body)
+        return {}
+
+    provider.client.get.side_effect = get
+    provider.client.post.return_value = deepcopy(validation)
+    provider.client.patch.side_effect = patch
+    return provider, saved, domain, nsx, validation
+
+
+def test_prepare_release_validates_saves_and_is_idempotent(release_provider):
+    provider, saved, _, _, _ = release_provider
+    result = provider.prepare_domain_release("9.0.0.0", "domain-1")
+    assert result["changed"] is True
+    provider.client.post.assert_called_once_with(
+        "/v1/releases/domains/domain-1/validations", {"targetVersion": "9.0.0.0"}, expected=(202,)
+    )
+    assert saved["targetVersion"] == "9.0.0.0"
+    assert not provider.prepare_domain_release("9.0.0.0", "domain-1")["changed"]
+    assert provider.client.post.call_count == provider.client.patch.call_count == 1
+
+
+def test_prepare_release_test_mode_only_reads(release_provider):
+    provider, saved, _, _, _ = release_provider
+    assert provider.prepare_domain_release("9.0.0.0", "domain-1", dry_run=True)["changed"]
+    assert saved["targetVersion"] == ""
+    provider.client.post.assert_not_called()
+    provider.client.patch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "target", [None, "", "latest", "9.0.0", "9.0.0-24733063", "9.0.0.0.24733063"]
+)
+def test_prepare_release_requires_exact_vcf_release(provider, target):
+    with pytest.raises(ERROR, match="target_release"):
+        provider.prepare_domain_release(target, "domain-1")
+    provider.client.get.assert_not_called()
+    provider.client.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"targetVersion": "5.2.1.0"},
+        {"patches": [{"productType": "NSX_T_MANAGER", "version": "9"}]},
+        {"targetSddcManagerVersion": "9.0.0.0.24703748"},
+        {"isCustomizedBom": True},
+        {"targetVxRailVersion": "9.0"},
+        {"upgradeSequence": {"optimizedMaintenanceWindow": True}},
+    ],
+)
+def test_prepare_release_preserves_conflicting_and_partial_plans(release_provider, change):
+    provider, saved, _, _, _ = release_provider
+    saved.update(change)
+    before = deepcopy(saved)
+    with pytest.raises(ERROR, match="conflicting or partially"):
+        provider.prepare_domain_release("9.0.0.0", "domain-1")
+    assert saved == before
+    provider.client.post.assert_not_called()
+    provider.client.patch.assert_not_called()
+
+
+def test_matching_release_preserves_customized_plan(release_provider):
+    provider, saved, _, _, _ = release_provider
+    saved.update(targetVersion="9.0.0.0", isCustomizedBom=True, patches=[{"version": "custom"}])
+    before = deepcopy(saved)
+    assert not provider.prepare_domain_release("9.0.0.0", "domain-1")["changed"]
+    assert saved == before
+    provider.client.patch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "associations", [[], [{"id": "other"}], [{"id": "domain-1"}, {"id": "other"}], [{}]]
+)
+def test_prepare_release_rejects_ambiguous_or_cross_domain_nsx(release_provider, associations):
+    provider, _, _, nsx, _ = release_provider
+    nsx["domains"] = associations
+    with pytest.raises(ERROR, match="NSX association"):
+        provider.prepare_domain_release("9.0.0.0", "domain-1")
+    provider.client.post.assert_not_called()
+    provider.client.patch.assert_not_called()
+
+
+def test_prepare_release_does_not_require_nsx(release_provider):
+    provider, _, domain, _, _ = release_provider
+    domain.pop("nsxtCluster")
+    assert provider.prepare_domain_release("9.0.0.0", "domain-1")["changed"]
+
+
+def test_prepare_release_polls_validation(release_provider, monkeypatch):
+    provider, _, _, _, _ = release_provider
+    provider.client.post.return_value = {"id": "validation-1", "executionStatus": "IN_PROGRESS"}
+    monkeypatch.setattr(api.time, "sleep", Mock())
+    assert provider.prepare_domain_release("9.0.0.0", "domain-1")["validationId"] == "validation-1"
+    assert any(
+        call.args[0] == "/v1/releases/domains/validations/validation-1"
+        for call in provider.client.get.call_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "execution_status,result_status",
+    [
+        ("COMPLETED", "WARNING"),
+        ("COMPLETED", "FAILED"),
+        ("COMPLETED", "UNKNOWN"),
+        ("FAILED", "FAILED"),
+        ("CANCELLED", "UNKNOWN"),
+        ("UNKNOWN", "UNKNOWN"),
+    ],
+)
+def test_prepare_release_validation_failure_does_not_save(
+    release_provider, execution_status, result_status
+):
+    provider, _, _, _, validation = release_provider
+    validation.update(executionStatus=execution_status, resultStatus=result_status)
+    validation["validationChecks"] = [
+        {
+            "name": "compatibility",
+            "resultStatus": "FAILED",
+            "errorResponse": {"errorCode": "INCOMPATIBLE_RELEASE"},
+        }
+    ]
+    provider.client.post.return_value = validation
+    with pytest.raises(ERROR, match="validation-1"):
+        provider.prepare_domain_release("9.0.0.0", "domain-1")
+    provider.client.patch.assert_not_called()
+
+
+def test_prepare_release_validation_timeout_does_not_save(release_provider, monkeypatch):
+    provider, _, _, _, validation = release_provider
+    validation["executionStatus"] = "IN_PROGRESS"
+    provider.client.post.return_value = validation
+    monkeypatch.setattr(api.time, "monotonic", Mock(side_effect=[0, 0, 2]))
+    with pytest.raises(ERROR, match="Timed out"):
+        provider.prepare_domain_release("9.0.0.0", "domain-1", timeout=1)
+    provider.client.patch.assert_not_called()
+
+
+def test_prepare_release_detects_intervening_plan_change(release_provider):
+    provider, saved, _, _, validation = release_provider
+
+    def validate(*args, **kwargs):
+        saved["targetVersion"] = "9.1.0.0"
+        return validation
+
+    provider.client.post.side_effect = validate
+    with pytest.raises(ERROR, match="changed during validation"):
+        provider.prepare_domain_release("9.0.0.0", "domain-1")
+    provider.client.patch.assert_not_called()
+
+
+@pytest.mark.parametrize("persisted", [True, False])
+def test_prepare_release_reconciles_uncertain_patch_without_retry(release_provider, persisted):
+    provider, saved, _, _, _ = release_provider
+
+    def patch(*args, **kwargs):
+        if persisted:
+            saved["targetVersion"] = "9.0.0.0"
+        raise transport.SddcConnectionError("connection lost")
+
+    provider.client.patch.side_effect = patch
+    if persisted:
+        assert provider.prepare_domain_release("9.0.0.0", "domain-1")["changed"]
+    else:
+        with pytest.raises(ERROR, match="outcome unknown"):
+            provider.prepare_domain_release("9.0.0.0", "domain-1")
+    assert provider.client.patch.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"bundleId": "wrong-bundle"},
+        {"status": "PENDING"},
+        {"status": "SCHEDULED"},
+        {"resource": {"resourceId": "other", "type": "DOMAIN"}},
+        {"resource": {"resourceId": "domain-1", "type": "CLUSTER"}},
+    ],
+)
+def test_fresh_upgrade_requires_exact_server_applicability(provider, override):
+    provider.client.elements.return_value = [
+        {
+            "bundleId": "bundle-1",
+            "resource": {"resourceId": "domain-1", "type": "DOMAIN"},
+            "status": "AVAILABLE",
+            **override,
+        }
+    ]
+    provider.client.get.return_value = {"targetVersion": "9.0.0.0"}
+    with pytest.raises(ERROR, match="not AVAILABLE"):
+        provider.create_upgrade("domain-1", "bundle-1", "9.0.0-123", "VCENTER")
+    provider.client.post.assert_not_called()
+
+
+def test_missing_domain_target_reports_preparation_step(provider):
+    provider.client.elements.return_value = []
+    provider.client.get.return_value = {"targetVersion": ""}
+    with pytest.raises(ERROR, match="vcf-upgrade.domain-release"):
+        provider.create_upgrade("domain-1", "bundle-1", "9.0.0-123", "VCENTER")
+    provider.client.post.assert_not_called()
+
+
+def test_applicability_reports_blocking_error_codes(provider):
+    provider.client.elements.return_value = [
+        {
+            "resource": {"resourceId": "domain-1", "type": "DOMAIN"},
+            "status": "ERROR",
+            "errors": [{"errorCode": "CANNOT_REACH_TARGET_VERSION_BY_VVS"}],
+        }
+    ]
+    provider.client.get.return_value = {"targetVersion": "9.0.0.0"}
+    with pytest.raises(ERROR, match="CANNOT_REACH_TARGET_VERSION_BY_VVS"):
+        provider.ensure_bundle_applicable("domain-1", "bundle-1", "NSX_T_MANAGER")
+
+
+@pytest.mark.parametrize(
+    "requested,available", [("NSX_T_MANAGER", "NSX_T_DATAPLANE"), ("NSX_EDGE", "NSX_T_MANAGER")]
+)
+def test_applicability_checks_nsx_phase_when_reported(provider, requested, available):
+    provider.client.elements.return_value = [
+        {
+            "bundleId": "bundle-1",
+            "resource": {"resourceId": "domain-1", "type": "DOMAIN"},
+            "status": "AVAILABLE",
+            "softwareComponents": [{"type": available}],
+        }
+    ]
+    provider.client.get.return_value = {"targetVersion": "9.0.0.0"}
+    with pytest.raises(ERROR, match="not AVAILABLE"):
+        provider.ensure_bundle_applicable("domain-1", "bundle-1", requested)
+
+
+def test_prepare_release_execution_and_state_use_pillar_and_test_mode(
+    release_provider, tmp_path, monkeypatch
+):
+    provider, saved, _, _, _ = release_provider
+    orch = orchestration.VcfUpgradeOrchestrator(provider, cachedir=tmp_path)
+    monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
+    monkeypatch.setattr(
+        execution,
+        "__opts__",
+        {
+            "pillar": {
+                "saltext.vcf": {
+                    "vcf_upgrade": {
+                        "target_release": "9.0.0.0",
+                        "domain_id": "domain-1",
+                    }
+                }
+            }
+        },
+        raising=False,
+    )
+    monkeypatch.setattr(states, "__opts__", {"test": True}, raising=False)
+    monkeypatch.setattr(
+        states,
+        "__salt__",
+        {"vcf_upgrade.prepare_domain_release": execution.prepare_domain_release},
+        raising=False,
+    )
+    result = states.domain_release_prepared("release", dry_run=False)
+    assert result["result"] is None
+    assert result["changes"]["targetRelease"] == "9.0.0.0"
+    assert saved["targetVersion"] == ""
+    assert not orch.lock_dir.exists()
+    provider.client.post.assert_not_called()
+    monkeypatch.setattr(states, "__opts__", {"test": False}, raising=False)
+    assert states.domain_release_prepared("release")["result"] is True
+    assert states.domain_release_prepared("release")["changes"] == {}
+
+
+def test_sequence_missing_component_target_does_not_inherit_release(workflow, monkeypatch):
+    orch, provider = workflow
+    monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
+    monkeypatch.setattr(
+        execution,
+        "_u",
+        lambda: {
+            "target_release": "9.0.0.0",
+            "domain_id": "domain-1",
+            "sequence": [{"type": "VCENTER"}],
+        },
+    )
+    with pytest.raises(ERROR, match="exact target build"):
+        execution.run_sequence()
+    provider.create_upgrade.assert_not_called()
+
+
+def test_applicability_reads_all_server_pages():
+    provider = api.VcfUpgradeProvider("manager.test", "user", "secret")
+    provider.client.get = Mock(
+        side_effect=[
+            {
+                "elements": [
+                    {
+                        "bundleId": "elsewhere",
+                        "status": "AVAILABLE",
+                        "resource": {
+                            "resourceId": "domain-2",
+                            "type": "DOMAIN",
+                        },
+                    }
+                ],
+                "pageMetadata": {"totalPages": 2},
+            },
+            {
+                "elements": [
+                    {
+                        "bundleId": "bundle-1",
+                        "status": "AVAILABLE",
+                        "resource": {
+                            "resourceId": "domain-1",
+                            "type": "DOMAIN",
+                        },
+                    }
+                ],
+                "pageMetadata": {"totalPages": 2},
+            },
+        ]
+    )
+    provider.ensure_bundle_applicable("domain-1", "bundle-1", "VCENTER")
+    assert provider.client.get.call_count == 2
+    assert provider.client.get.call_args.kwargs["params"] == {"pageNumber": 1}
+
+
+def test_prepare_release_lock_prevents_parallel_validation(release_provider, tmp_path, monkeypatch):
+    provider, _, _, _, _ = release_provider
+    orch = orchestration.VcfUpgradeOrchestrator(provider, cachedir=tmp_path)
+    monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
+    monkeypatch.setattr(execution, "_u", lambda: {})
+    with orch.manager_lock():
+        with pytest.raises(ERROR, match="Another VCF upgrade"):
+            execution.prepare_domain_release("9.0.0.0", domain_id="domain-1")
+    provider.client.get.assert_not_called()
+    provider.client.post.assert_not_called()
+
+
+def test_preparation_rechecks_nsx_scope_before_saving(release_provider):
+    provider, _, _, nsx, validation = release_provider
+
+    def validate(*args, **kwargs):
+        nsx["domains"].append({"id": "domain-2"})
+        return validation
+
+    provider.client.post.side_effect = validate
+    with pytest.raises(ERROR, match="NSX association"):
+        provider.prepare_domain_release("9.0.0.0", "domain-1")
+    provider.client.patch.assert_not_called()
