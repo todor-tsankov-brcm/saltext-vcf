@@ -1168,7 +1168,7 @@ def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
     prepare = Mock(return_value=upload)
     monkeypatch.setattr(execution, "_orch", lambda *args, **kwargs: orch)
     monkeypatch.setattr(execution, "_prepare_host_image", prepare)
-    monkeypatch.setattr(execution, "_u", lambda: {"options": {"personality_id": "from-pillar"}})
+    monkeypatch.setattr(execution, "_u", lambda: {})
 
     def run(stage, **kwargs):
         return execution.run(
@@ -1178,7 +1178,6 @@ def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
             schedule_for_later=False,
             options={
                 "cluster_id": "cluster-1",
-                "personality_id": "old-cluster-personality",
             },
             host_image={"esx_version": "9.1.0-0.0.456"},
             skip_inapplicable=True,
@@ -1209,6 +1208,47 @@ def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
     run("report")
     assert run("image")["changed"] is False
     provider.create_upgrade.assert_called_once()
+
+
+@pytest.mark.parametrize("selector,expected", [
+    ({"personality_name": "existing"}, "resolved"),
+    ({"personality_id": "explicit", "personality_name": "ignored"}, "explicit"),
+])
+def test_existing_personality_reaches_host_payload_without_import(workflow, selector, expected):
+    orch, provider = workflow
+    provider.find_personality.return_value = "resolved"
+    provider.inapplicable_reason = Mock(return_value=None)
+    provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
+    _run_sequence(orch, [{"type": "HOST", "host_image": {},
+                          "options": {"cluster_id": "cluster-1", **selector}}], stage="precheck")
+    assert provider.create_upgrade.call_args.kwargs["personality_id"] == expected
+    if "personality_id" in selector:
+        provider.find_personality.assert_not_called()
+    else:
+        provider.find_personality.assert_called_once_with("existing")
+
+
+def test_discovered_host_clusters_share_existing_personality(workflow, monkeypatch, tmp_path):
+    _, provider = workflow
+    provider.client.elements.return_value = [{"id": "c2"}, {"id": "c1"}]
+    provider.find_personality.return_value = "shared-personality"
+    provider.inapplicable_reason = Mock(return_value=None)
+    provider.create_upgrade.return_value = {"upgradeId": "upgrade-1", "draftModeUsed": True}
+    monkeypatch.setattr(execution, "__opts__", {"cachedir": str(tmp_path)}, raising=False)
+    monkeypatch.setattr(execution, "_provider", Mock(return_value=provider))
+    prepare = Mock()
+    monkeypatch.setattr(execution, "_prepare_host_image", prepare)
+    monkeypatch.setattr(execution, "_u", lambda: {})
+    result = execution.run_host_clusters(
+        target_version="9.1.0-123", domain_id="domain-1", schedule_for_later=False,
+        options={"personality_name": "existing"},
+    )
+    assert [item["clusterId"] for item in result["data"]["clusters"]] == ["c1", "c2"]
+    assert [(call.kwargs["cluster_id"], call.kwargs["personality_id"])
+            for call in provider.create_upgrade.call_args_list] == [
+                ("c1", "shared-personality"), ("c2", "shared-personality")
+            ]
+    prepare.assert_not_called()
 
 
 def test_host_state_upgrades_discovered_clusters_in_order(workflow, monkeypatch, tmp_path):
@@ -3512,4 +3552,30 @@ def test_preparation_rechecks_nsx_scope_before_saving(release_provider):
     provider.client.post.side_effect = validate
     with pytest.raises(ERROR, match="NSX association"):
         provider.prepare_domain_release("9.0.0.0", "domain-1")
+    provider.client.patch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "selector,configured,expected",
+    [
+        ({}, {"domain_id": "domain-1"}, "domain-1"),
+        ({}, {"domain_name": "workload"}, "domain-2"),
+        ({"domain_name": "workload"}, {"domain_id": "domain-1"}, "domain-2"),
+        ({"domain_id": "domain-1", "domain_name": "ignored"}, {}, "domain-1"),
+    ],
+)
+@pytest.mark.parametrize("saved_release", ["9.0.0.0", ""])
+def test_get_domain_release_reads_saved_state_instead_of_desired_pillar(
+    provider, monkeypatch, selector, configured, expected, saved_release
+):
+    saved = {"domainId": expected, "targetVersion": saved_release, "patches": []}
+    provider.client.elements.return_value = [{"id": "domain-2", "name": "workload"}]
+    provider.client.get.return_value = saved
+    connection = Mock(return_value=provider)
+    monkeypatch.setattr(execution, "_provider", connection)
+    monkeypatch.setattr(execution, "_u", lambda: {"target_release": "9.1.0.0", **configured})
+    assert execution.get_domain_release(profile="lab", **selector) == saved
+    connection.assert_called_once_with(profile="lab")
+    provider.client.get.assert_called_once_with(f"/v1/releases/domains/{expected}")
+    provider.client.post.assert_not_called()
     provider.client.patch.assert_not_called()

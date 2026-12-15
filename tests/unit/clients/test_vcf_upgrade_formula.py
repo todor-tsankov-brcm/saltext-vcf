@@ -36,7 +36,7 @@ def formula(tmp_path):
     """Use the real Salt renderer, include handling, extensions, and compiler."""
     highstates = []
 
-    def render(sls, sequence, *, test=False):
+    def render(sls, sequence, *, test=False, options=None):
         opts = deepcopy(salt.config.DEFAULT_MINION_OPTS)
         opts.update(
             id="formula-test",
@@ -58,6 +58,7 @@ def formula(tmp_path):
                     "domain_name": "workload",
                     "target_release": "9.0.0.0",
                     "sequence": sequence,
+                    "options": options or {},
                 }
             }
         }
@@ -121,6 +122,43 @@ def execute(engine, high, *, fail=None):
     return called, {row["__id__"]: row for row in result.values()}
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ({"cluster_name": "cluster-two"}, {"cluster_name": "cluster-two"}),
+        (
+            {"cluster_id": "id-1", "cluster_name": "cluster-two"},
+            {"cluster_id": "id-1", "cluster_name": "cluster-two"},
+        ),
+    ],
+)
+def test_host_selector_renders_explicit_cluster_stages(formula, options, expected):
+    _, _, chunks = formula("vcf-upgrade.host", [component("HOST", options=options)])
+    host = [chunk for chunk in chunks if chunk["state"] == "vcf_upgrade" and chunk["__id__"] != RELEASE_ID]
+    assert {chunk["fun"] for chunk in host} == {
+        "component_validated", "host_image_imported", "component_prechecked",
+        "component_upgraded", "component_reported",
+    }
+    assert all(chunk["options"] == expected for chunk in host)
+
+
+@pytest.mark.parametrize("selector", [{"personality_name": "existing"}, {"personality_id": "p1"}])
+def test_existing_host_personality_skips_image_import(formula, selector):
+    _, _, chunks = formula("vcf-upgrade.host", [component("HOST", options={"cluster_name": "c1", **selector})])
+    host = [chunk for chunk in chunks if chunk["state"] == "vcf_upgrade" and chunk["__id__"] != RELEASE_ID]
+    assert {chunk["fun"] for chunk in host} == {
+        "component_validated", "component_prechecked", "component_upgraded", "component_reported"
+    }
+    assert all(chunk["options"] == {"cluster_name": "c1", **selector} for chunk in host)
+    assert all("host_image" not in chunk for chunk in host)
+
+
+def test_shared_personality_option_skips_image_import(formula):
+    _, _, chunks = formula("vcf-upgrade.host", [component("HOST", options={"cluster_id": "c1"})],
+                           options={"personality_name": "shared"})
+    assert not any(chunk.get("fun") == "host_image_imported" for chunk in chunks)
+
+
 @pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items())[1:])
 def test_standalone_components_require_preparation_before_all_work(formula, ctype, slug):
     engine, _, chunks = formula(f"vcf-upgrade.{slug}", [component(ctype)])
@@ -141,6 +179,22 @@ def test_explicit_host_clusters_share_one_preparation_before_images(formula):
     assert len(images) == 2
     for image in images:
         assert RELEASE_ID in ancestors(engine, image["__id__"])
+
+
+def test_host_cluster_names_with_yaml_punctuation_preserve_selectors_and_order(formula):
+    names = ["Cluster #2", "Cluster: 'east'"]
+    engine, _, chunks = formula(
+        "vcf-upgrade.host",
+        [component("HOST", clusters=[{"cluster_name": name} for name in names])],
+    )
+    images = [chunk for chunk in chunks if chunk["fun"] == "host_image_imported"]
+    assert [image["options"]["cluster_name"] for image in images] == names
+    (first_report,) = [
+        chunk["__id__"]
+        for chunk in chunks
+        if chunk["fun"] == "component_reported" and chunk["options"]["cluster_name"] == names[0]
+    ]
+    assert first_report in ancestors(engine, images[1]["__id__"])
 
 
 @pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items())[1:])
