@@ -1021,7 +1021,6 @@ def test_expanded_host_clusters_use_component_target(workflow):
             ],
             "9.1.0-123",
         ),
-        domain_id="domain-1",
     )
     assert [entry["target_version"] for entry in expanded] == ["9.1.0-123", "9.1.0-123"]
 
@@ -1683,7 +1682,6 @@ def test_sequence_runs_in_fixed_component_order(workflow):
     host = {"type": "HOST", "options": {"cluster_id": "c1", "personality_id": "p1"}}
     expanded = orch._expand(
         _approved_components([host, "VCENTER", "NSX_T_MANAGER", "SDDC_MANAGER"], "9.1.0-123"),
-        domain_id="domain-1",
     )
     assert [spec["type"] for spec in expanded] == [
         "SDDC_MANAGER",
@@ -1707,7 +1705,6 @@ def test_same_type_entries_keep_their_given_order(workflow):
             },
             {"type": "SDDC_MANAGER", "target_version": "9.1.0-123"},
         ],
-        domain_id="domain-1",
     )
     assert [spec["name"] for spec in expanded] == ["SDDC_MANAGER", "HOST:c2", "HOST:c1"]
 
@@ -1778,7 +1775,6 @@ def test_host_expansion_discards_display_name_and_keeps_cluster_identity(workflo
             ],
             "9.1.0-123",
         ),
-        domain_id="domain-1",
     )
     assert result[0]["name"] == "HOST:c-1"
     assert "name" not in result[0]["options"]
@@ -2105,9 +2101,7 @@ def test_unresolved_shared_domain_blocks_entire_sequence(workflow, name, domains
     orch, provider = workflow
     provider.client.elements.return_value = domains
     provider.sync_depot = Mock()
-    specs = _approved_components(
-        [{"type": "SDDC_MANAGER", "domain_id": "d1"}, "VCENTER"], "9.1.0-123"
-    )
+    specs = _approved_components(["SDDC_MANAGER", "VCENTER"], "9.1.0-123")
     with pytest.raises(ERROR, match=match):
         orch.sequence(specs, domain_name=name, sync_depot=True)
     provider.sync_depot.assert_not_called()
@@ -2130,28 +2124,23 @@ def test_component_workflows_accept_shared_domain_name(workflow, monkeypatch, co
     )
 
 
-def test_domain_id_takes_precedence_within_each_upgrade_spec(workflow, monkeypatch):
+def test_shared_domain_id_takes_precedence_for_entire_sequence(workflow, monkeypatch):
     orch, provider = workflow
     monkeypatch.setattr(execution, "_orch", lambda **kwargs: orch)
     monkeypatch.setattr(execution, "_u", lambda: {"domain_id": "shared", "domain_name": "ignored"})
-    specs = _approved_components(
-        [{"type": "SDDC_MANAGER", "domain_id": "override", "domain_name": "ignored"}, "VCENTER"],
-        "9.1.0-123",
-    )
+    specs = _approved_components(["SDDC_MANAGER", "VCENTER"], "9.1.0-123")
     result = execution.run_sequence(specs, dry_run=True)
-    assert [entry["domainId"] for entry in result["data"]["sequence"]] == ["override", "shared"]
+    assert [entry["domainId"] for entry in result["data"]["sequence"]] == ["shared", "shared"]
     provider.client.elements.assert_not_called()
 
 
-def test_entry_domain_name_takes_precedence_over_inherited_selector(workflow):
+def test_shared_domain_name_is_resolved_once_for_entire_sequence(workflow):
     orch, provider = workflow
     provider.client.elements.return_value = [{"id": "workload-id", "name": "workload"}]
-    specs = _approved_components(
-        ["SDDC_MANAGER", {"type": "VCENTER", "domain_name": "workload"}], "9.1.0-123"
-    )
-    result = orch.sequence(specs, domain_id="management-id", dry_run=True)
+    specs = _approved_components(["SDDC_MANAGER", "VCENTER"], "9.1.0-123")
+    result = orch.sequence(specs, domain_name="workload", dry_run=True)
     assert [entry["domainId"] for entry in result["data"]["sequence"]] == [
-        "management-id",
+        "workload-id",
         "workload-id",
     ]
     provider.client.elements.assert_called_once_with("/v1/domains")
@@ -3004,17 +2993,15 @@ def test_standalone_execute_checks_target_and_prechecks(
 
 @pytest.mark.parametrize("target", ["9.1.0-123", "latest"])
 @pytest.mark.parametrize(
-    "pillar,entry,domain_id,domain_name",
+    "pillar,domain_id,domain_name",
     [
-        ({"domain_id": "domain-1"}, {}, "domain-1", None),
-        ({"domain_name": "workload"}, {}, None, "workload"),
-        ({"domain_id": "domain-1"}, {"domain_name": "workload"}, None, "workload"),
-        ({"domain_name": "workload"}, {"domain_id": "domain-2"}, "domain-2", None),
-        ({}, {"domain_id": "domain-2", "domain_name": "ignored"}, "domain-2", "ignored"),
+        ({"domain_id": "domain-1"}, "domain-1", None),
+        ({"domain_name": "workload"}, None, "workload"),
+        ({"domain_id": "domain-2", "domain_name": "ignored"}, "domain-2", "ignored"),
     ],
 )
 def test_component_sls_preserves_explicit_target_and_immediate_execution(
-    target, pillar, entry, domain_id, domain_name
+    target, pillar, domain_id, domain_name
 ):
     root = Path(__file__).resolve().parents[3] / "vcf-infra" / "vcf-upgrade"
     environment = jinja2.Environment(
@@ -3033,7 +3020,7 @@ def test_component_sls_preserves_explicit_target_and_immediate_execution(
             "profile": None,
             **pillar,
         },
-        entries={"VCENTER": [{"target_version": target, "schedule_for_later": False, **entry}]},
+        entries={"VCENTER": [{"target_version": target, "schedule_for_later": False}]},
         opts={"id": "test-minion"},
         salt={"saltutil.running": lambda: []},
     )
