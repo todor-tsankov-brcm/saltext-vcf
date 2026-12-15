@@ -28,6 +28,24 @@ def test_duplicate_personality_name_fails():
         provider.find_personality("desired")
 
 
+def test_null_ids_resolve_both_name_selectors():
+    provider = Mock()
+    provider.resolve_domain_id.return_value = "domain"
+    provider.resolve_cluster_id.return_value = "cluster"
+    provider.find_personality.return_value = "personality"
+    provider.resolve_upgrade_resource.side_effect = RuntimeError("selected")
+    orch = VcfUpgradeOrchestrator(provider)
+    with pytest.raises(RuntimeError, match="selected"):
+        orch._sequence([{"type": "HOST", "target_version": "9.0.0-123", "options": {
+            "cluster_id": None, "cluster_name": "cluster-a",
+            "personality_id": None, "personality_name": "shared",
+            "esx_quick_patch_mode": None,
+        }}], domain_id="domain", stage="validate")
+    provider.resolve_cluster_id.assert_called_once_with("domain", "cluster-a")
+    provider.find_personality.assert_called_once_with("shared")
+    provider.resolve_upgrade_resource.assert_called_once_with("domain", "HOST", "cluster")
+
+
 @pytest.mark.parametrize("options,lookup", [
     ({"personality_name": "desired"}, True),
     ({"personality_name": "ignored", "personality_id": "explicit"}, False),
