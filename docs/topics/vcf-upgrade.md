@@ -135,6 +135,13 @@ enclosing `target_version` fallback. Direct component calls require an explicit
 `target_version` argument. Set `domain_id` or `domain_name` only on the enclosing
 `vcf_upgrade` configuration; all sequence components use that domain.
 
+On SDDC Manager 9.0, Salt sends an empty Edge cluster selection for the NSX
+Manager phase and uses the Edge-only option for the later NSX Edge phase. This
+separation relies on SDDC Manager's data-plane optimization workflow. The 9.0
+upgrade detail API does not distinguish an omitted Edge selection from an
+explicitly empty selection, so do not reuse drafts created with a different
+selection for the Manager phase.
+
 ```yaml
 saltext.vcf:
   vcf_upgrade:
@@ -191,6 +198,9 @@ Rerun with the same endpoint, domain, target and options. The workflow queries u
 history and check sets before submitting work. It resumes a matching draft or active
 upgrade and verifies completed upgrades against inventory. Inspect the reported remote
 IDs in SDDC Manager if the resource scope, task outcome or matching operation is ambiguous.
+For a terminal failed upgrade, the workflow reads its task: a non-retryable failure is
+history and a new upgrade can be created; a retryable failure is prechecked and retried
+through the task API. Failure to confirm the task status or retryability stops the run.
 A recovered draft must expose the requested upgrade options. For example, some
 versions omit temporary network settings from the vCenter Reduced Downtime Migration
 upgrade response. An operator must verify and complete that draft in SDDC Manager.

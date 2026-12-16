@@ -252,6 +252,37 @@ class VcfUpgradeOrchestrator:
                 if stage in {"all", "report"}:
                     result["health"] = self._health(plan, ctype, options)
                 return dict(result, status="COMPLETED", skipped=True)
+            if remote.get("_retryable_task_id"):
+                if stage == "report":
+                    raise CommandExecutionError(f"Upgrade {uid} has not completed successfully")
+                if create_only:
+                    return dict(result, status=status)
+                result["changed"] |= self._precheck(uid, plan, ctype, life)
+                if stage == "precheck":
+                    return dict(result, status="PRECHECK_COMPLETED")
+                task_id = remote["_retryable_task_id"]
+                self.provider.ensure_resource_idle(options.get("cluster_id") or plan["domainId"])
+                try:
+                    self.provider.client.patch(f"/v1/tasks/{task_id}", {})
+                except (SddcConnectionError, SddcHttpError) as exc:
+                    if isinstance(exc, SddcHttpError) and exc.status_code not in TRANSIENT_HTTP:
+                        raise
+                    current = self.provider.upgrade_status(uid)
+                    if current.get("status") not in ACTIVE_UPGRADE | SUCCESS_UPGRADE:
+                        raise CommandExecutionError(
+                            f"Retry outcome unknown for upgrade {uid}; inspect its task before retrying"
+                        ) from exc
+                result["changed"] = True
+                if stage == "execute":
+                    return dict(result, status="SUBMITTED")
+                monitored = self.provider.wait_upgrade(
+                    uid, life["upgrade_timeout_seconds"], life["poll_interval_seconds"]
+                )
+                result["upgradeStatus"] = monitored["upgradeStatus"]
+                result["status"] = "UPGRADE_COMPLETED" if stage == "upgrade" else "COMPLETED"
+                if stage == "all":
+                    result["health"] = self._health(plan, ctype, options)
+                return result
             if status not in ACTIVE_UPGRADE | {"DRAFT", "PENDING"}:
                 raise CommandExecutionError(f"Upgrade {uid} requires reconciliation: {status}")
         if stage == "execute":
@@ -592,9 +623,11 @@ class VcfUpgradeOrchestrator:
                 raise CommandExecutionError(
                     "upgrade_id does not match the selected component, build and scope"
                 )
-            if stage == "execute" and remote["status"] not in ACTIVE_UPGRADE | SUCCESS_UPGRADE | {
-                "DRAFT"
-            }:
+            if (
+                stage == "execute"
+                and not remote.get("_retryable_task_id")
+                and remote["status"] not in ACTIVE_UPGRADE | SUCCESS_UPGRADE | {"DRAFT"}
+            ):
                 raise CommandExecutionError(f"Upgrade cannot execute from {remote['status']}")
             if spec["requires_timing"] and (
                 not remote or remote["status"] not in ACTIVE_UPGRADE | SUCCESS_UPGRADE

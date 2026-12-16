@@ -31,6 +31,13 @@ FAIL_UPGRADE = {
     "COMPLETED_WITH_INVALID_DATA",
 }
 BUNDLE_TERMINAL = {"SUCCESSFUL", "FAILED", "CANCELLED"}
+REPLACEABLE_UPGRADE_FAILURES = {
+    "FAILED",
+    "COMPLETED_WITH_FAILURE",
+    "COMPLETED_WITH_INVALID_DATA",
+    "TIMEDOUT",
+    "ERROR",
+}
 
 
 COMPONENTS = {"SDDC_MANAGER", "HCX", "NSX_T_MANAGER", "NSX_EDGE", "VCENTER", "HOST"}
@@ -646,6 +653,13 @@ class VcfUpgradeProvider:
                 and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
             ):
                 return upgrade_id
+            if (
+                options.get("isEdgeOnlyUpgrade") is True
+                and "isDatapathApplianceUpgrade" not in options
+                and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
+                and self._is_vcf_90_manager()
+            ):
+                return upgrade_id
         return None
 
     def inapplicable_reason(
@@ -742,7 +756,8 @@ class VcfUpgradeProvider:
         esx_upgrade_failure_retry_delay=300,
         esx_quick_patch_mode=None,
     ):
-        if _component(component_type) == "NSX_EDGE":
+        nsx_edge = _component(component_type) == "NSX_EDGE"
+        if nsx_edge:
             # In the newer phase-based API, select datapath without the management plane.
             # The VCF 9.0 API has different Edge-only semantics and needs its own handling.
             nsx_mp_upgrade = False
@@ -854,22 +869,21 @@ class VcfUpgradeProvider:
             fqdn = self._nsxt_fqdn(domain_id)
             if not fqdn:
                 raise CommandExecutionError(f"No nsxtCluster.vipFqdn found for domain {domain_id}")
-            payload["nsxtUpgradeUserInputSpecs"] = [
-                {
-                    "nsxtId": fqdn,
-                    "nsxtUpgradeOptions": {
-                        "isMpUpgrade": boolean(nsx_mp_upgrade),
-                        "isDatapathApplianceUpgrade": boolean(nsx_datapath_appliance_upgrade),
-                        "isEdgeOnlyUpgrade": boolean(nsx_edge_only_upgrade),
-                        "isHostClustersUpgradeParallel": boolean(
-                            nsx_host_clusters_upgrade_parallel
-                        ),
-                        "isEdgeClustersUpgradeParallel": boolean(
-                            nsx_edge_clusters_upgrade_parallel
-                        ),
-                    },
-                }
-            ]
+            legacy_nsx = self._is_vcf_90_manager()
+            nsx_options = {
+                "isEdgeOnlyUpgrade": nsx_edge if legacy_nsx else boolean(nsx_edge_only_upgrade),
+                "isHostClustersUpgradeParallel": boolean(nsx_host_clusters_upgrade_parallel),
+                "isEdgeClustersUpgradeParallel": boolean(nsx_edge_clusters_upgrade_parallel),
+            }
+            if not legacy_nsx:
+                nsx_options.update(
+                    isMpUpgrade=boolean(nsx_mp_upgrade),
+                    isDatapathApplianceUpgrade=boolean(nsx_datapath_appliance_upgrade),
+                )
+            nsx_spec = {"nsxtId": fqdn, "nsxtUpgradeOptions": nsx_options}
+            if legacy_nsx and not boolean(nsx_datapath_appliance_upgrade):
+                nsx_spec["nsxtEdgeClusterUpgradeSpecs"] = []
+            payload["nsxtUpgradeUserInputSpecs"] = [nsx_spec]
         elif component_type == "VCENTER":
             # When omitted, SDDC Manager selects the mechanism for the versions.
             v = {"resourceId": domain_id}
@@ -1075,6 +1089,20 @@ class VcfUpgradeProvider:
                 continue
             if len(resources) != 1:
                 raise CommandExecutionError(f"Upgrade {uid} includes additional resources")
+            if detail.get("status") in REPLACEABLE_UPGRADE_FAILURES:
+                task_id = _id(detail.get("taskId") or uid, "task_id")
+                task = self.client.get(f"/v1/tasks/{task_id}")
+                if (
+                    task.get("id") != task_id
+                    or str(task.get("status") or "").upper() != "FAILED"
+                    or not isinstance(task.get("isRetryable"), bool)
+                ):
+                    raise CommandExecutionError(
+                        f"Cannot determine retryability of failed upgrade {uid} task {task_id}"
+                    )
+                if not task["isRetryable"]:
+                    continue
+                detail = dict(detail, _retryable_task_id=task_id)
             if component_type == "HOST" and options.get("personality_id"):
                 personality_id = (resources[0].get("personalitySpec") or {}).get("personalityId")
                 if personality_id != options["personality_id"]:
@@ -1093,18 +1121,21 @@ class VcfUpgradeProvider:
                     and boolean(options.get("nsx_edge_only_upgrade", False)),
                 }
                 if not all(isinstance(phase.get(k), bool) for k in expected):
-                    # The 9.0 API has no MP/datapath flags. Its non-Edge-only,
-                    # non-parallel, unscoped workflow includes NSX Manager. Accept it
-                    # only when it completed on a confirmed 9.0 manager; missing fields
-                    # on newer releases or active work do not prove the phase.
+                    # VCF 9.0 represents the phases using Edge-only and cluster selection.
+                    if (
+                        "isMpUpgrade" not in phase
+                        and "isDatapathApplianceUpgrade" not in phase
+                        and isinstance(phase.get("isEdgeOnlyUpgrade"), bool)
+                        and phase["isEdgeOnlyUpgrade"] != (component_type == "NSX_EDGE")
+                        and self._is_vcf_90_manager()
+                    ):
+                        continue
                     legacy_full = (
-                        component_type == "NSX_T_MANAGER"
-                        and boolean(options.get("nsx_mp_upgrade", True))
-                        and not boolean(options.get("nsx_edge_only_upgrade", False))
-                        and detail.get("status") in SUCCESS_UPGRADE
-                        and phase.get("isEdgeOnlyUpgrade") is False
-                        and phase.get("isHostClustersUpgradeParallel") is False
-                        and phase.get("isEdgeClustersUpgradeParallel") is False
+                        phase.get("isEdgeOnlyUpgrade") is (component_type == "NSX_EDGE")
+                        and phase.get("isHostClustersUpgradeParallel")
+                        is boolean(options.get("nsx_host_clusters_upgrade_parallel", False))
+                        and phase.get("isEdgeClustersUpgradeParallel")
+                        is boolean(options.get("nsx_edge_clusters_upgrade_parallel", False))
                         and "isMpUpgrade" not in phase
                         and "isDatapathApplianceUpgrade" not in phase
                         and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
@@ -1144,13 +1175,10 @@ class VcfUpgradeProvider:
             confirm(upgrade.get("vcenterUpgradeUserInputSpec"), expected, "vCenter options")
         if payload.get("nsxtUpgradeUserInputSpecs"):
             if upgrade.get("_legacy_full_nsx_upgrade"):
-                # The 9.0 response cannot echo the newer phase flags. Verify the
-                # NSX identity instead, after find_upgrade has established the
-                # completed legacy workflow, bundle, and domain.
                 confirm(
-                    (upgrade.get("nsxtUpgradeUserInputSpec") or {}).get("nsxtId"),
-                    payload["nsxtUpgradeUserInputSpecs"][0]["nsxtId"],
-                    "NSX identity",
+                    upgrade.get("nsxtUpgradeUserInputSpec"),
+                    payload["nsxtUpgradeUserInputSpecs"][0],
+                    "NSX options",
                 )
                 return
             confirm(

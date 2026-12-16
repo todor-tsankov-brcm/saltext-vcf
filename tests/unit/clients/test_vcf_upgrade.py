@@ -242,6 +242,7 @@ def test_download_patch_payload(provider):
 
 @pytest.mark.parametrize("component", ["SDDC_MANAGER", "NSX_T_MANAGER", "VCENTER", "HOST"])
 def test_create_payloads(provider, component):
+    provider._is_vcf_90_manager = Mock(return_value=False)
     provider.client.elements.return_value = [
         {
             "resource": {"resourceId": "domain-1", "type": "DOMAIN"},
@@ -408,6 +409,7 @@ def test_hcx_uses_patch_bundle_not_install(provider):
 
 
 def test_nsx_edge_payload_is_edge_only(provider):
+    provider._is_vcf_90_manager = Mock(return_value=False)
     provider.client.get.return_value = {"nsxtCluster": {"vipFqdn": "nsx.test"}}
     payload = provider.build_upgrade_payload("domain-1", "bundle-1", "9.1.0-123", "NSX_EDGE")
     assert payload["draftMode"] is True
@@ -418,6 +420,23 @@ def test_nsx_edge_payload_is_edge_only(provider):
         "isHostClustersUpgradeParallel": False,
         "isEdgeClustersUpgradeParallel": False,
     }
+
+
+@pytest.mark.parametrize("component,edge_only", [("NSX_T_MANAGER", False), ("NSX_EDGE", True)])
+def test_vcf_90_nsx_phase_payload(provider, component, edge_only):
+    provider._is_vcf_90_manager = Mock(return_value=True)
+    provider.client.get.return_value = {"nsxtCluster": {"vipFqdn": "nsx.test"}}
+    spec = provider.build_upgrade_payload("domain-1", "bundle-1", "9.0.0-123", component)[
+        "nsxtUpgradeUserInputSpecs"
+    ][0]
+    assert spec["nsxtUpgradeOptions"] == {
+        "isEdgeOnlyUpgrade": edge_only,
+        "isHostClustersUpgradeParallel": False,
+        "isEdgeClustersUpgradeParallel": False,
+    }
+    assert ("nsxtEdgeClusterUpgradeSpecs" in spec) is not edge_only
+    if not edge_only:
+        assert spec["nsxtEdgeClusterUpgradeSpecs"] == []
 
 
 @pytest.mark.parametrize(
@@ -2661,11 +2680,98 @@ def test_cancelled_upgrade_during_polling_still_fails(provider):
         provider.wait_upgrade("upgrade", timeout=30, interval=1)
 
 
-def test_cancelled_host_is_replaced_with_new_draft_and_prechecked(workflow):
+@pytest.mark.parametrize("component", orchestration.COMPONENT_ORDER)
+def test_nonretryable_failed_upgrade_is_history(provider, component):
+    provider.client.elements.side_effect = [[{"id": "failed"}], []]
+    provider.upgrade_status = Mock(return_value={
+        "id": "failed", "bundleId": "bundle-1", "status": "COMPLETED_WITH_FAILURE",
+        "taskId": "failed", "resourceType": "CLUSTER" if component == "HOST" else "DOMAIN",
+        "resourceUpgradeSpecs": [{"resourceId": "cluster" if component == "HOST" else "domain"}],
+    })
+    provider.client.get.return_value = {"id": "failed", "status": "FAILED", "isRetryable": False}
+    options = {"cluster_id": "cluster"} if component == "HOST" else {}
+    assert provider.find_upgrade("domain", "bundle-1", component, options) is None
+    provider.client.get.assert_called_once_with("/v1/tasks/failed")
+
+
+@pytest.mark.parametrize("task", [
+    {"id": "failed", "status": "IN_PROGRESS", "isRetryable": False},
+    {"id": "failed", "status": "FAILED"},
+    {"id": "other", "status": "FAILED", "isRetryable": False},
+])
+def test_failed_upgrade_with_uncertain_task_blocks_replacement(provider, task):
+    provider.client.elements.side_effect = [[{"id": "failed"}], []]
+    provider.upgrade_status = Mock(return_value={
+        "id": "failed", "bundleId": "bundle-1", "status": "COMPLETED_WITH_FAILURE",
+        "resourceType": "DOMAIN", "resourceUpgradeSpecs": [{"resourceId": "domain"}],
+    })
+    provider.client.get.return_value = task
+    with pytest.raises(ERROR, match="Cannot determine retryability"):
+        provider.find_upgrade("domain", "bundle-1", "VCENTER", {})
+
+
+def test_retryable_failure_remains_recoverable(provider):
+    provider.client.elements.side_effect = [[{"id": "failed"}], []]
+    provider.upgrade_status = Mock(return_value={
+        "id": "failed", "bundleId": "bundle-1", "status": "COMPLETED_WITH_FAILURE",
+        "resourceType": "DOMAIN", "resourceUpgradeSpecs": [{"resourceId": "domain"}],
+    })
+    provider.client.get.return_value = {"id": "failed", "status": "FAILED", "isRetryable": True}
+    result = provider.find_upgrade("domain", "bundle-1", "VCENTER", {})
+    assert result["_retryable_task_id"] == "failed"
+
+
+def test_retryable_failed_upgrade_is_prechecked_and_retried(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = {
+        "id": "old", "status": "COMPLETED_WITH_FAILURE", "_retryable_task_id": "old"
+    }
+    result = _stage(orch, "VCENTER", "precheck")
+    assert result["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
+    provider.client.patch.assert_not_called()
+    provider.find_precheck.return_value = "run-1"
+    provider.precheck_status = Mock(return_value={"status": "COMPLETED", "failed": False})
+    result = _stage(orch, "VCENTER", "upgrade")
+    assert result["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
+    provider.client.patch.assert_called_once_with("/v1/tasks/old", {})
+    provider.create_upgrade.assert_not_called()
+
+
+def test_unknown_retry_result_does_not_create_another_upgrade(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = {
+        "id": "old", "status": "COMPLETED_WITH_FAILURE", "_retryable_task_id": "old"
+    }
+    provider.client.patch.side_effect = transport.SddcConnectionError("lost reply")
+    provider.upgrade_status = Mock(return_value={"status": "COMPLETED_WITH_FAILURE"})
+    with pytest.raises(ERROR, match="Retry outcome unknown"):
+        _stage(orch, "VCENTER", "upgrade")
+    provider.client.patch.assert_called_once()
+    provider.create_upgrade.assert_not_called()
+
+
+def test_retryable_failure_does_not_retry_when_precheck_fails(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = {
+        "id": "old", "status": "COMPLETED_WITH_FAILURE", "_retryable_task_id": "old"
+    }
+    provider.wait_precheck.return_value = {"failed": True, "issues": []}
+    with pytest.raises(ERROR, match="Precheck failed"):
+        _stage(orch, "VCENTER", "upgrade")
+    provider.client.patch.assert_not_called()
+    provider.create_upgrade.assert_not_called()
+
+
+@pytest.mark.parametrize("old_status", ["CANCELLED", "COMPLETED_WITH_FAILURE"])
+def test_terminal_host_is_replaced_with_new_draft_and_prechecked(workflow, old_status):
     orch, provider = workflow
     provider.find_upgrade = api.VcfUpgradeProvider.find_upgrade.__get__(provider)
     provider.inapplicable_reason = Mock(return_value=None)
-    records = {"old": {"id": "old", "bundleId": "bundle-1", "status": "CANCELLED"}}
+    records = {"old": {
+        "id": "old", "bundleId": "bundle-1", "status": old_status,
+        "resourceType": "CLUSTER", "resourceUpgradeSpecs": [{"resourceId": "cluster"}],
+    }}
+    provider.client.get.return_value = {"id": "old", "status": "FAILED", "isRetryable": False}
     provider.client.elements.side_effect = lambda path, *args: (
         [{"id": uid} for uid in records] if path == "/v1/upgrades" else []
     )
@@ -2725,11 +2831,40 @@ def test_missing_nsx_phase_blocks_submission(provider):
         provider.find_upgrade("domain-1", "bundle-1", "NSX_T_MANAGER", {})
 
 
+def test_vcf_90_recovers_edge_draft_without_reusing_manager_upgrade(provider):
+    manager = {
+        "id": "manager-upgrade",
+        "bundleId": "bundle-1",
+        "status": "COMPLETED_WITH_SUCCESS",
+        "resourceType": "DOMAIN",
+        "resourceUpgradeSpecs": [{"resourceId": "domain-1"}],
+        "nsxtUpgradeUserInputSpec": {
+            "nsxtId": "nsx.test",
+            "nsxtEdgeClusterUpgradeSpecs": [],
+            "nsxtHostClusterUpgradeSpecs": [],
+            "nsxtUpgradeOptions": {
+                "isEdgeOnlyUpgrade": False,
+                "isHostClustersUpgradeParallel": False,
+                "isEdgeClustersUpgradeParallel": False,
+            },
+        },
+    }
+    edge = deepcopy(manager)
+    edge["id"] = "edge-upgrade"
+    edge["status"] = "DRAFT"
+    edge["nsxtUpgradeUserInputSpec"]["nsxtUpgradeOptions"]["isEdgeOnlyUpgrade"] = True
+    provider.client.elements.side_effect = [[manager, edge], []]
+    provider.client.get.side_effect = [manager, edge]
+    provider._is_vcf_90_manager = Mock(return_value=True)
+    assert provider.find_upgrade("domain-1", "bundle-1", "NSX_EDGE", {})["id"] == "edge-upgrade"
+
+
 @pytest.mark.parametrize(
     "status,manager_version,accepted",
     [
         ("COMPLETED_WITH_SUCCESS", "9.0.0.0.24703748", True),
-        ("INPROGRESS", "9.0.0.0.24703748", False),
+        ("INPROGRESS", "9.0.0.0.24703748", True),
+        ("DRAFT", "9.0.0.0.24703748", True),
         ("COMPLETED_WITH_SUCCESS", "9.1.0.0.12345678", False),
     ],
 )
@@ -2766,7 +2901,7 @@ def test_legacy_nsx_full_upgrade_recovery(provider, status, manager_version, acc
     payload = {"nsxtUpgradeUserInputSpecs": [{"nsxtId": "nsx.test"}]}
     provider.validate_recovered_options(recovered, payload)
     payload["nsxtUpgradeUserInputSpecs"][0]["nsxtId"] = "other.test"
-    with pytest.raises(ERROR, match="NSX identity"):
+    with pytest.raises(ERROR, match="NSX options.nsxtId"):
         provider.validate_recovered_options(recovered, payload)
 
 
@@ -2876,6 +3011,7 @@ def test_recovered_vcenter_draft_requires_requested_network(provider):
 
 
 def test_recovered_nsx_draft_requires_requested_parallel_options(provider):
+    provider._is_vcf_90_manager = Mock(return_value=False)
     provider.client.get.return_value = {"nsxtCluster": {"vipFqdn": "nsx.test"}}
     payload = provider.build_upgrade_payload(
         "d", "b", "9.1.0-123", "NSX_T_MANAGER", nsx_host_clusters_upgrade_parallel=True
