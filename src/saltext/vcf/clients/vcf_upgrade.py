@@ -1003,7 +1003,7 @@ class VcfUpgradeProvider:
         if not matching and len(managers) == 1:
             matching = managers
         if len(matching) != 1 or not matching[0].get("version"):
-            raise CommandExecutionError("Cannot determine SDDC Manager API version for NSX upgrade")
+            raise CommandExecutionError("Cannot determine SDDC Manager API version for upgrade")
         return _version(matching[0]["version"])[0][:2] == (9, 0)
 
     def ensure_resource_idle(self, resource_id):

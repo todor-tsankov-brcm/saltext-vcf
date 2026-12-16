@@ -547,6 +547,12 @@ class VcfUpgradeOrchestrator:
         if stage == "execute" and len(expanded) != 1:
             raise CommandExecutionError("Executing a draft requires one component")
         for spec in expanded:
+            if (
+                spec["type"] == "VCENTER"
+                and spec.get("draft_mode") is None
+                and self.provider._is_vcf_90_manager()
+            ):
+                spec["draft_mode"] = False
             direct = spec["type"] == "SDDC_MANAGER" or spec.get("draft_mode") is False
             spec["requires_timing"] = spec.get("require_execution_approval") or (
                 stage in {"all", "upgrade", "execute"} and (not create_only or direct)

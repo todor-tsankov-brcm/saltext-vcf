@@ -715,6 +715,7 @@ def _full_upgrade(orch, component, version, **kwargs):
 
 @pytest.fixture
 def workflow(provider, tmp_path):
+    provider._is_vcf_90_manager = Mock(return_value=False)
     provider.find_bundle = Mock(return_value=bundle())
     provider.resolve_upgrade_resource = Mock(return_value="resource-1")
     provider.management_domain_id = Mock()
@@ -1605,6 +1606,23 @@ def test_vcenter_explicit_direct_submission_follows_precheck(workflow):
     assert result["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
     assert [call[0] for call in order.mock_calls] == ["check", "create"]
     assert obj.create_upgrade.call_args.kwargs["draft_mode"] is False
+    obj.execute_upgrade.assert_not_called()
+
+
+def test_vcenter_90_default_prechecks_before_direct_submission(workflow):
+    orch, obj = workflow
+    obj._is_vcf_90_manager.return_value = True
+    result = _stage(orch, "VCENTER", "precheck")
+    assert result["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
+    obj.start_precheck.assert_called_once_with(
+        None, "domain-1", "bundle-1", "VCENTER", resource_id="resource-1"
+    )
+    obj.create_upgrade.assert_not_called()
+    obj.find_precheck.return_value = "run-1"
+    obj.precheck_status = Mock(return_value={"failed": False})
+    _stage(orch, "VCENTER", "upgrade")
+    assert obj.create_upgrade.call_args.kwargs["draft_mode"] is False
+    obj.start_precheck.assert_called_once()
     obj.execute_upgrade.assert_not_called()
 
 
