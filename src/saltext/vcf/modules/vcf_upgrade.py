@@ -484,12 +484,12 @@ def run(
     """Run/resume one component through download, precheck, execution and verification.
 
     ``stage`` runs one step only: ``image`` (create and import the HOST image),
-    ``validate`` (no changes), ``precheck`` (bundle, draft and
+    ``validate`` (refreshes the online catalog if enabled), ``precheck`` (bundle, draft and
     prechecks; never starts the upgrade), ``upgrade`` (execute and wait) or ``report``
     (post-upgrade verification). Each step discovers progress from SDDC Manager.
 
-    With ``skip_inapplicable``, skip a component that is absent from the domain,
-    is already at the target, or has no matching upgrade bundle in the depot.
+    With ``skip_inapplicable``, skip a component that is absent from the domain
+    or is already at the target. An applicable component requires a matching PATCH bundle.
 
     CLI Example:
 
@@ -497,6 +497,7 @@ def run(
 
         salt-call vcf_upgrade.run
     """
+
     return _single(
         component_type,
         target_version,
@@ -562,10 +563,18 @@ def run_host_clusters(
                 "options": {**image_options, "cluster_id": cluster_id},
                 "host_image": image_settings,
                 "skip_inapplicable": True,
+                "require_execution_approval": True,
             }
             for cluster_id in cluster_ids
         ]
-        orch._sequence(preflight, domain_id=domain_id, dry_run=True, stage="all")
+        orch._sequence(
+            preflight,
+            domain_id=domain_id,
+            lifecycle=cfg.get("lifecycle"),
+            dry_run=dry_run,
+            sync_depot=_sync_depot_enabled(cfg),
+            stage="validate",
+        )
         results = []
         skipped = []
         for cluster_id in cluster_ids:
