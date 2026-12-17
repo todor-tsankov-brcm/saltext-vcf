@@ -21,8 +21,9 @@ class SddcConnectionError(CommandExecutionError):
 class SddcHttpError(CommandExecutionError):
     """An HTTP failure with a status available to read-only polling policy."""
 
-    def __init__(self, method, path, status_code, detail=None):
+    def __init__(self, method, path, status_code, detail=None, *, error_code=None):
         self.status_code = status_code
+        self.error_code = error_code
         message = f"SDDC Manager API {method} {path} failed: HTTP {status_code}"
         if detail:
             message = f"{message}: {detail}"
@@ -161,8 +162,14 @@ class SddcManagerClient:
             if response.status_code == 401 and auth and attempt == 0:
                 continue
             if response.status_code not in expected:
+                try:
+                    error_data = response.json()
+                except ValueError:
+                    error_data = None
+                error_code = error_data.get("errorCode") if isinstance(error_data, dict) else None
                 raise SddcHttpError(
-                    method, path, response.status_code, self._error_detail(path, response)
+                    method, path, response.status_code, self._error_detail(path, response),
+                    error_code=error_code,
                 )
             if not response.text.strip():
                 return {}
@@ -172,6 +179,8 @@ class SddcManagerClient:
                 raise CommandExecutionError(
                     f"SDDC Manager API {method} {path} returned invalid JSON"
                 ) from None
+            if method == "GET" and path == "/v1/system/check-sets" and isinstance(data, list):
+                return data
             if not isinstance(data, dict):
                 raise CommandExecutionError(
                     f"SDDC Manager API {method} {path} returned a non-object response"

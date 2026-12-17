@@ -36,13 +36,18 @@ def bundle_downloaded(name, **kwargs):
     return _call(name, "vcf_upgrade.download_bundle", **kwargs)
 
 
+def domain_release_prepared(name, **kwargs):
+    """Validate and select an explicit VCF release without starting upgrades."""
+    return _call(name, "vcf_upgrade.prepare_domain_release", **kwargs)
+
+
 def upgrade_created(name, **kwargs):
-    """Ensure a checkpointed upgrade exists; SDDC Manager creation can self-start."""
+    """Create a draft or submit an explicitly approved direct upgrade after prechecks."""
     return _call(name, "vcf_upgrade.create_upgrade", **kwargs)
 
 
 def upgrade_executed(name, upgrade_id, **kwargs):
-    """Explicitly execute an existing draft; prefer upgraded for automatic prechecks."""
+    """Verify and execute the selected draft after its prechecks pass."""
     return _call(name, "vcf_upgrade.execute_upgrade", upgrade_id=upgrade_id, **kwargs)
 
 
@@ -71,7 +76,7 @@ def sequence_completed(name, **kwargs):
 
 
 def host_image_imported(name, **kwargs):
-    """Create the vCenter image and checkpoint the imported personality ID."""
+    """Create the vCenter image and resolve the imported personality ID."""
     return _call(name, "vcf_upgrade.run", stage="image", **kwargs)
 
 

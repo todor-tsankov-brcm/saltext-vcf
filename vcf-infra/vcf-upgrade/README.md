@@ -22,27 +22,116 @@ salt-call state.apply vcf-upgrade.vcf-upgrade
 | 5 | `vcf-upgrade.host` | `HOST`, one workflow per cluster |
 | 6 | `vcf-upgrade.nsx-edge` | `NSX_EDGE` (after the hosts) |
 
-A component starts only when the previous component's SLS fully succeeded; the first failure
-stops the run. Run one component alone with `salt-call state.apply vcf-upgrade.vcenter`.
+A component starts only when its prerequisites have succeeded;
+the first failure stops dependent work. Run one component alone with
+`salt-call state.apply vcf-upgrade.vcenter`.
 
-The formula defaults to the full sequence in the table and syncs the online depot. Use
-`saltext.vcf:vcf_upgrade:sequence` to override the list with entries containing `type`,
-`target_build`, `options`, or `clusters` for `HOST`. An explicit `component_type` without
-a `sequence` selects just that component.
+The formula lists the full sequence in the table and syncs the online depot.
+Every enabled component requires its own explicit `target_version` (an exact build
+or `latest`); there is no shared build default. Override
+`saltext.vcf:vcf_upgrade:sequence` with the components approved for your environment.
+For a single component, use a one-entry sequence. The selected build must already
+be visible in the depot during validation.
+
+## Upgrade targets
+
+Set `target_release` to the domain's VCF release and `target_version` on each
+component to its exact build or explicit `latest`. Neither has a default:
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    domain_name: example-workload-domain
+    target_release: "9.0.0.0"
+    sequence:
+      - type: NSX_T_MANAGER
+        target_version: "9.0.0-24733063"
+        schedule_for_later: false
+      - type: HOST
+        target_version: "9.0.0-24755229"
+        schedule_for_later: false
+```
+
+## Component options
+
+Set these values under `options` in a component's `sequence` entry. For example:
+
+```yaml
+sequence:
+  - type: VCENTER
+    target_version: "9.0.0-<vcenter-build>"
+    options:
+      vcenter_upgrade_mechanism: InPlace
+```
+
+The mechanism is optional. When omitted, the request leaves it to SDDC Manager
+to select the upgrade path. Known values include `InPlace`, `Migration`, and
+`ReducedDowntimeMigration`; availability depends on the installed and target
+versions and the SDDC Manager configuration. An explicitly selected unsupported
+mechanism is rejected by SDDC Manager.
+
+The following options are passed to SDDC Manager for the corresponding component.
+An unset value means the field is omitted; the server determines its behavior.
+
+| Component | Option | Default | Purpose |
+|---|---|---|---|
+| VCENTER | `vcenter_upgrade_mechanism` | unset | Optional upgrade mechanism override. |
+| VCENTER | `vcenter_appliance_size`, `vcenter_appliance_storage_size` | unset | Target appliance and storage sizes. |
+| VCENTER | `vcenter_network_mode` | unset | Temporary network: `AUTOMATIC` or `STATIC`. |
+| VCENTER | `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask`, `vcenter_temporary_gateway` | unset | IPv4 settings; all three are required for `STATIC`. |
+| NSX_T_MANAGER | `nsx_mp_upgrade` | `true` | Upgrade the management plane. |
+| NSX_T_MANAGER | `nsx_datapath_appliance_upgrade` | `false` | Upgrade datapath appliances. At least one of management plane and datapath must be enabled. |
+| NSX_T_MANAGER | `nsx_edge_only_upgrade` | `false` | Request Edge-only upgrade where the API supports it. |
+| NSX_T_MANAGER | `nsx_host_clusters_upgrade_parallel`, `nsx_edge_clusters_upgrade_parallel` | `false` | Upgrade the respective clusters in parallel. |
+| HOST | `cluster_id` or `cluster_name`, `personality_id` or `personality_name` | unset | Select a cluster and an existing personality. IDs take precedence over names when both are supplied. Without a personality selector the formula prepares and imports an image. |
+| HOST | `parallel_upgrade` | `true` | Request parallel upgrade. |
+| HOST | `esx_enable_quickboot`, `esx_enable_quick_patch`, `esx_evacuate_offline_vms` | `true` | Control the corresponding ESXi upgrade options. |
+| HOST | `esx_enforce_hcl_validation` | `false` | Request HCL validation enforcement during ESXi remediation. |
+| HOST | `esx_pre_remediation_power_action` | `DO_NOT_CHANGE_VMS_POWER_STATE` | VM power action before remediation. |
+| HOST | `esx_upgrade_failure_action` | `RETRY` | Action on upgrade failure. |
+| HOST | `esx_upgrade_failure_retry_count`, `esx_upgrade_failure_retry_delay` | `3`, `300` | Retry count and delay passed to SDDC Manager. |
+| HOST | `esx_quick_patch_mode` | unset | Quick patch mode; when omitted, SDDC Manager selects its behavior. |
+
+Set these under `saltext.vcf:vcf_upgrade:options` or an individual HOST
+sequence entry's `options`; entry options override shared options. For example:
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    options:
+      esx_enforce_hcl_validation: false
+```
+
+The unsupported `esx_silence_vsan_hcl_during_upgrade` option is rejected.
+Explicit quick-patch modes must be returned by SDDC Manager to resume a draft.
+
+For `NSX_EDGE`, the workflow selects the datapath phase and overrides the
+management-plane, datapath and Edge-only flags. The VCF 9.0 API has different
+Edge-only semantics; see the recovery guidance before using this phase.
 
 ## ESXi image configuration
 
 Omit `clusters` or leave it empty to upgrade all clusters in the selected SDDC
 Manager domain. The HOST state discovers the clusters when it runs and upgrades
-them one at a time. Set `domain_id` to select a workload domain. The default is the
-management domain. To upgrade only specific clusters, list their SDDC Manager
-cluster IDs under `clusters`.
+them one at a time. Set `domain_name` to the exact SDDC Manager domain name or
+set `domain_id` to its UUID. When both are set, `domain_id` takes precedence.
+To upgrade only specific clusters, list their SDDC Manager cluster IDs or exact
+cluster names under `clusters`, or supply a selector in `options`. Names are
+resolved within the selected domain; `cluster_id` takes precedence when both
+selectors are supplied.
 The image state reads the ESXi target from the selected HOST bundle and matches its
 build to a base image in the vCenter vLCM depot. To specify the exact depot image
 version explicitly, set the optional `esx_version` on the HOST entry or a cluster.
 Configure `saltext.vcf:vcenter` with the registered vCenter host and credentials.
 When using a profile, its vCenter connection can be configured alongside its SDDC
 Manager connection.
+
+Set `options.personality_name` to the exact name of an existing SDDC Manager
+personality, or set `options.personality_id` to its ID. When both are present,
+the ID takes precedence. The HOST state uses the selected personality without
+creating or importing an image. A missing or ambiguous name fails the state.
+SDDC Manager supports only one personality for each version. All clusters and
+hosts managed by the same SDDC Manager must share that version's personality.
 
 ```yaml
 saltext.vcf:
@@ -75,11 +164,14 @@ For `SDDC_MANAGER`, creating the upgrade starts it, so `precheck` stops after it
 cluster's inventory verification. The HOST state runs the same steps internally for
 each cluster discovered at runtime.
 
+Some SDDC Manager versions or configurations do not support vCenter drafts. If SDDC Manager
+explicitly rejects a vCenter draft as unsupported, the precheck runs without a draft; the upgrade
+step rechecks the results before creating the direct upgrade. An explicitly requested draft
+continues to fail if the server does not support it.
+
 ## Rerun and skipping
 
-Rerun the same state to resume. Every component (and every `HOST` cluster) has its own
-checkpoint, `<cachedir>/<host>-<type>[-<cluster>]-<target>.json`, or `<checkpoint_file>.<slug>`
-when `checkpoint_file` is set. Per component, the run:
+Rerun the same state to resume. SDDC Manager supplies the current progress for each component and HOST cluster. The run
 
 - skips a component that has no `sequence` entry ("not configured");
 - skips a component with no matching upgrade bundle in the depot
@@ -88,26 +180,24 @@ when `checkpoint_file` is set. Per component, the run:
 - skips a component whose inventory already reports the target version (`SDDC_MANAGER`,
   `NSX_T_MANAGER`, `VCENTER`, `HOST`). This needs the target bundle to still be listed;
 - skips `NSX_EDGE` when SDDC Manager upgrade history confirms a completed domain-wide NSX
-  datapath upgrade for the selected bundle, even from another minion. HCX reruns rely on
-  their checkpoint;
-- resumes an interrupted component from its checkpoint, and only verifies a finished one.
+  datapath upgrade for the selected bundle, even from another minion;
+- resumes an existing upgrade for the same resource and bundle and verifies a finished one.
 
-A skipped component never blocks the next one: the run moves on in the fixed order.
+For hosts, reruns look up the imported personality by its name derived from the domain,
+cluster and target. Resolve ambiguous upgrade or personality records in SDDC Manager.
 
-For hosts, reruns reuse the imported personality ID from the cluster checkpoint.
-If an image submission was interrupted, check the named image in vCenter and SDDC
-Manager before reconciling the checkpoint. A checkpoint for a host draft created
-with a pillar personality belongs to the earlier workflow. Resolve that draft
-in SDDC Manager before starting a new image-based upgrade for the same cluster.
+## Target version
 
-## Target build
-
-`target_build` (or `target_version`) is optional per entry. When omitted, the newest upgrade
-bundle for that component in the depot is used after the online depot sync. The default
-checkpoint is named `<host>-<type>-<target-build>.json` using the resolved bundle version.
-Host upgrades include the cluster ID before the target build. A rerun reuses the recorded
-target.
-Archive the checkpoint after confirming the upgrade has finished to pick up a newer build.
+Set an exact version and build or explicit `latest` on each component's
+`target_version`. Component entries do not inherit a target from the enclosing
+configuration or from `target_release`. With `latest`, the workflow resumes a
+matching unfinished upgrade or selects the newest matching PATCH bundle.
+Set `domain_name` or `domain_id` only in `vcf_upgrade` configuration.
+All sequence components use that domain. If both are set, `domain_id` takes precedence.
+Set `schedule_for_later: false` to approve immediate execution, or
+set it to `true` and supply a future, timezone-qualified `scheduled_timestamp`.
+vCenter draft rejection stops the workflow. Use `draft_mode: false` to explicitly
+select direct submission after prechecks.
 
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.
