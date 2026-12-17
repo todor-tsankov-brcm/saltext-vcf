@@ -1,12 +1,13 @@
 {#- Full ordered VCF upgrade.
 
     Each component has its own SLS under vcf-upgrade/. They are included here and chained in
-    the fixed order SDDC Manager, HCX, NSX Manager, vCenter, ESX hosts, NSX Edge: a component
+    the fixed order domain release preparation, SDDC Manager, HCX, NSX Manager,
+    vCenter, ESX hosts, NSX Edge: a component
     starts only after the previous component's SLS fully succeeded, and the first failure stops
-    the run. The workflow skips unconfigured components, components without a matching
-    depot bundle, components absent from the domain and components already at the target.
+    the run. The workflow skips unconfigured components, components absent from the
+    domain and components already at the target.
     Rerun to resume: finished components are skipped and an interrupted one
-    continues from its checkpoint.
+    discovers progress in SDDC Manager.
 
     Run a single component:  state.apply vcf-upgrade.<slug>   (e.g. vcenter)
 -#}
