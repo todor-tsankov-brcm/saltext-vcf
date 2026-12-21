@@ -228,6 +228,7 @@ do not want a terminal tied up. Check progress with `GET /v1/upgrades` or the SD
 | `ID ... multiple state declarations of the same type` | an old formula with several steps under one ID | use the current formula |
 | `...GET /v1/domains/domain-c9 failed: HTTP 404` | `domain_id` set to a vCenter cluster ID | Supply the SDDC Manager domain UUID or omit `domain_id` and set `domain_name` |
 | `no upgrade bundle in the depot for target <build>` | the SLS skipped a component without a matching bundle | section 6 lists how to check the depot |
+| `Configuration reconciliation outcome unknown` | SDDC Manager may have accepted the request | Inspect the tasks for the selected domain before retrying |
 | `submission outcome is unknown` | create call may have reached SDDC Manager | section 8 |
 | `HTTP 400 (UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE ...)` | bundle not applicable to the domain, for example NSX 9.2.0 while SDDC Manager is on 9.1.x | choose a bundle that matches the current release, or upgrade SDDC Manager first |
 | `Expected one vCenter depot base image for HOST bundle ESXi version …` | missing or ambiguous vLCM depot match | Confirm the image is available in vCenter, or set a matching `esx_version` explicitly |

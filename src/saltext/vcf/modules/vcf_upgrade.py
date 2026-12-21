@@ -180,6 +180,33 @@ def _orch(**kwargs):
     )
 
 
+def reconcile_configuration(
+    domain_id=None, *, domain_name=None, dry_run=False, timeout=None, poll_interval=None, **kwargs
+):
+    """Apply all applicable SDDC Manager configuration upgrades for a domain."""
+    cfg = _u()
+    life = cfg.get("lifecycle") or {}
+    orch = _orch(**kwargs)
+    dry_run = boolean(dry_run)
+    with orch.manager_lock(read_only=dry_run):
+        domain_id = orch.provider.resolve_domain_id(**_domain_selector(cfg, domain_id, domain_name))
+        data = orch.provider.reconcile_configuration(
+            domain_id,
+            dry_run=dry_run,
+            timeout=life.get("precheck_timeout_seconds", 7200) if timeout is None else timeout,
+            interval=(
+                life.get("poll_interval_seconds", 60) if poll_interval is None else poll_interval
+            ),
+        )
+        if data.get("taskId"):
+            comment = f"Configuration upgrades reconciled for domain {domain_id}"
+        elif not data["changed"]:
+            comment = f"No applicable configuration upgrades for domain {domain_id}"
+        else:
+            comment = f"Would reconcile configuration upgrades for domain {domain_id}"
+        return orch.result(data["changed"], comment, **data)
+
+
 def prepare_domain_release(
     target_release=None,
     domain_id=None,
