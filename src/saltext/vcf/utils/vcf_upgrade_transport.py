@@ -14,6 +14,9 @@ except ImportError:
         """Execution failure when running outside Salt."""
 
 
+TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
+
+
 class SddcConnectionError(CommandExecutionError):
     """A request failed before a usable HTTP response was received."""
 
@@ -227,13 +230,13 @@ class SddcManagerClient:
             requested_page = page + 1
             params = {**params, "pageNumber": requested_page}
 
-    def get_task(self, task_id):
-        return self.get(f"/v1/tasks/{task_id}")
+    def get_task(self, task_id, *, collection="/v1/tasks"):
+        return self.get(f"{collection}/{task_id}")
 
-    def wait_task(self, task_id, timeout=3600, interval=30):
+    def wait_task(self, task_id, timeout=3600, interval=30, *, collection="/v1/tasks"):
         deadline, interval = poll_settings(timeout, interval)
         while time.monotonic() < deadline:
-            last = self.get_task(task_id)
+            last = self.get_task(task_id, collection=collection)
             status = str(last.get("status", "UNKNOWN")).upper()
             if status in {"SUCCESSFUL", "COMPLETED_WITH_SUCCESS", "SUCCESS"}:
                 return last
