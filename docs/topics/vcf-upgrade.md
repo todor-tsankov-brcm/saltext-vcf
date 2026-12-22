@@ -116,7 +116,10 @@ Read-only states and dry runs submit no upgrades. A dry run
 still needs API access and valid configuration; it does not run actual prechecks.
 
 SDDC Manager upgrades use direct submission. The workflow runs prechecks before
-submitting them. NSX, vCenter and HOST use drafts and prechecks before execution.
+submitting them. NSX and HOST use drafts and prechecks before execution. vCenter
+uses direct submission after prechecks by default with SDDC Manager 9.0 and uses a
+draft by default with later SDDC Manager versions. Set `draft_mode` explicitly to
+override the default when required by the server.
 
 `execute_upgrade` verifies that the upgrade ID matches the requested component,
 domain and resolved build, then runs or verifies its prechecks before committing the
@@ -132,6 +135,15 @@ requires its own explicit exact build or `latest` before it can run. Override
 enclosing `target_version` fallback. Direct component calls require an explicit
 `target_version` argument. Set `domain_id` or `domain_name` only on the enclosing
 `vcf_upgrade` configuration; all sequence components use that domain.
+
+On SDDC Manager 9.0, Salt sends an empty Edge cluster selection for the NSX
+Manager phase and uses the Edge-only option for the later NSX Edge phase. This
+separation relies on SDDC Manager's data-plane optimization workflow. The 9.0
+upgrade detail API does not distinguish an omitted Edge selection from an
+explicitly empty selection, so do not reuse drafts created with a different
+selection for the Manager phase. On 9.0, `NSX_T_MANAGER` must include the
+management plane and rejects `nsx_edge_only_upgrade`; use `NSX_EDGE` for the
+Edge phase.
 
 ```yaml
 saltext.vcf:
