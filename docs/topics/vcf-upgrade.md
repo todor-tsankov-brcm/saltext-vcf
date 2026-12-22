@@ -16,6 +16,11 @@ Use the existing SDDC Manager connection pillar. Load credentials from your
 secret backend. HTTPS certificate verification defaults to true; install the
 appropriate CA trust on the minion.
 
+### Single component without a sequence
+
+For a single component, `sequence` is optional. Set `component_type`,
+`target_version`, and `schedule_for_later` directly under `vcf_upgrade`:
+
 ```yaml
 saltext.vcf:
   sddc_manager:
@@ -26,9 +31,8 @@ saltext.vcf:
   vcf_upgrade:
     # Illustrative release and component build; replace with supported values.
     target_release: "9.0.0.0"
-    sequence:
-      - type: SDDC_MANAGER
-        target_version: "9.0.0-24703748"
+    component_type: SDDC_MANAGER
+    target_version: "9.0.0-24703748"
     domain_name: example-management-domain
     schedule_for_later: false # Immediate execution
     lifecycle:
@@ -38,19 +42,40 @@ saltext.vcf:
       poll_interval_seconds: 60
 ```
 
+### Components in a sequence
+
+Use `sequence` for one or more components. The following `vcf_upgrade` block
+selects the same single component as the example above. Keep the same
+connection and any shared lifecycle settings.
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    target_release: "9.0.0.0"
+    domain_name: example-management-domain
+    sequence:
+      - type: SDDC_MANAGER
+        target_version: "9.0.0-24703748"
+        schedule_for_later: false
+```
+
+### Shared settings
+
 All execution functions accept `profile=<name>` to select the existing
 `saltext.vcf:profiles:<name>:sddc_manager` connection. Upgrade settings remain
 under the common `saltext.vcf:vcf_upgrade` key. Set `domain_id` or `domain_name`
-on `vcf_upgrade` to select the domain for the entire sequence. Use the exact name
+on `vcf_upgrade` to select the domain for either form. Use the exact name
 shown in SDDC Manager. `domain_id` wins when both keys are set.
-Set `target_version=latest` in a
-component call or `target_version: latest` on a sequence entry to select the newest matching depot
-bundle. A workflow resumes a matching unfinished upgrade before selecting a new
-bundle. Each enabled component requires an explicit exact build or `latest`.
+Each enabled component requires an exact build or explicit `latest` in
+`target_version`. With `latest`, a workflow resumes a matching unfinished
+upgrade before selecting the newest matching depot bundle.
+Put component-specific settings under `options` alongside `target_version`.
 
 Set `target_release` to the domain's VCF release, such as `9.0.0.0`, without a
-component build. Each sequence entry's `target_version` selects that component's
-build or explicit `latest`. There is no default release or component target.
+component build. There is no default release or component target.
+The upgrade SLS files use `target_release` as the desired saved release for the
+selected domain, including the standalone SDDC Manager upgrade. If the saved
+target differs, SDDC Manager must validate the new target before Salt saves it.
 
 ## Discover available versions
 
@@ -59,7 +84,7 @@ candidates for the selected component and domain:
 
 ```bash
 salt-call vcf_upgrade.list_target_versions SDDC_MANAGER \
-  domain_name=example-management-domain
+  domain_name=example-management-domain min_bump=ANY
 ```
 
 Choose a returned release and list its exact PATCH bundle versions. The release
@@ -69,9 +94,9 @@ below is illustrative; replace it with the release you want to inspect:
 salt-call vcf_upgrade.list_bundle_builds 9.1.0.0 SDDC_MANAGER PATCH
 ```
 
-Copy the returned version/build string into `target_version` on the matching
-`saltext.vcf:vcf_upgrade:sequence` entry. If the output includes `(released YYYY-MM-DD)`,
-omit that annotation:
+Copy the returned version/build string into `target_version` directly under
+`vcf_upgrade` for the single-component form, or into the matching sequence
+entry. If the output includes `(released YYYY-MM-DD)`, omit that annotation:
 
 ```yaml
 target_version: "<version-build returned by list_bundle_builds>"
@@ -89,16 +114,36 @@ This is not an inventory of component patches and does not establish a supported
 upgrade path; confirm that against the source and target release documentation.
 Pass both the component and image type to `list_bundle_builds`, `download_bundle`,
 and `plan`. Use the exact image type advertised by the depot. Upgrade workflows
-request `PATCH` for the component being upgraded.
+request `PATCH` for the component being upgraded. For an SDDC Manager bundle
+whose component reports `UNKNOWN`, Salt verifies the bundle ID and exact
+component version against the release catalog's PATCH entries.
 
 ## Preview and execute
 
-After setting the selected target in pillar, preview the workflow before executing:
+With `vcf-infra/` in the Salt file roots, use the formula to preview and apply
+either pillar form:
 
 ```bash
-salt-call vcf_upgrade.run dry_run=true
-salt-call state.single vcf_upgrade.upgraded name=management-upgrade test=true
-salt-call state.single vcf_upgrade.upgraded name=management-upgrade
+salt-call state.apply vcf-upgrade.vcf-upgrade test=true
+salt-call state.apply vcf-upgrade.vcf-upgrade
+```
+
+To call the single-component function or state directly, use a domain with its
+target release already selected. Pass the component and target build to each
+call. Replace `<version-build>` with the version returned by
+`list_bundle_builds`.
+
+```bash
+salt-call vcf_upgrade.run component_type=SDDC_MANAGER \
+  domain_name=example-management-domain target_version='<version-build>' dry_run=true
+
+salt-call state.single vcf_upgrade.upgraded name=management-upgrade \
+  component_type=SDDC_MANAGER domain_name=example-management-domain \
+  target_version='<version-build>' schedule_for_later=false test=true
+
+salt-call state.single vcf_upgrade.upgraded name=management-upgrade \
+  component_type=SDDC_MANAGER domain_name=example-management-domain \
+  target_version='<version-build>' schedule_for_later=false
 ```
 
 The state downloads the selected bundle, creates the upgrade, polls completion,
@@ -162,9 +207,10 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 
 With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
 component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
-using SDDC Manager inventory. The SLS can skip unconfigured components, missing
-bundles, and components already at the target. If an upgrade targets SDDC Manager,
-NSX, or vCenter, validation must resolve that appliance in the selected domain.
+using SDDC Manager inventory. The SLS can skip unconfigured components, components
+absent from the domain, and components already at the target when the target bundle
+is still listed. Validation fails when an applicable component has no matching PATCH
+bundle.
 A rerun resumes where the last run stopped. The
 HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
 specifies `esx_version`. It imports the image before creating the upgrade draft. See the
