@@ -171,6 +171,22 @@ domain and resolved build, then runs or verifies its prechecks before committing
 draft. Provide those values through the call or the existing upgrade pillar. A
 precheck-only operation and draft creation can omit execution timing.
 
+Failure summaries include the severity and, when available, the importance of
+each named finding. To see validation messages and remediation details, run
+`salt-call vcf_upgrade.get_precheck_status CHECK_SET_ID` with the ID from the
+failure. Each entry in `issues` has a `remediations` list with messages and
+any supplied links. Salt converts validation errors with a
+`remediationMessage` (the SDDC Manager 9.0 shape) into the same list format
+used by SDDC Manager 9.1 notifications. An empty list means the finding
+supplied no remediation.
+
+The public API describes an error's `context` as a JSON object whose keys
+can vary by validation. The SDDC Manager 9.0.0.0 and 9.1.0.0 implementations
+can include `importanceLevel` and `validationStatus` for individual checks.
+Salt copies these values into each finding when present and returns `null`
+for missing values.
+See the [SDDC Manager Get Result API reference](https://developer.broadcom.com/xapis/sddc-manager-api/latest/v1/system/check-sets/runId/get/).
+
 ## Explicit component sequencing
 
 List the components approved for your release and environment in
