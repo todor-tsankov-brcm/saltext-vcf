@@ -181,6 +181,18 @@ def test_shared_personality_option_skips_image_import(formula):
     assert set(host_stages(chunks)) == HOST_STAGES
 
 
+@pytest.mark.parametrize("ctype,slug", [("HOST", "host"), ("NSX_EDGE", "nsx-edge")])
+def test_shared_cluster_selector_keeps_component_scoped(formula, ctype, slug):
+    _, _, chunks = formula(
+        f"vcf-upgrade.{slug}",
+        [component(ctype)],
+        options={"cluster_name": "target-cluster"},
+    )
+    stages = host_stages(chunks)
+    assert "component_upgraded" in stages
+    assert "host_clusters_upgraded" not in stages
+
+
 @pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
 def test_standalone_components_require_preparation_before_all_work(formula, ctype, slug):
     engine, high, _ = formula(f"vcf-upgrade.{slug}", [component(ctype)])
@@ -263,6 +275,69 @@ def test_full_workflow_prepares_once_before_all_components(formula, sequence):
     assert all(result[state_id]["result"] is True for state_id in expected)
 
 
+@pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
+@pytest.mark.parametrize("standalone", [True, False], ids=["standalone", "full"])
+def test_single_component_pillar_runs_only_selected_component(formula, ctype, slug, standalone):
+    sls = slug if standalone else "vcf-upgrade"
+    target = "9.0.0-123"
+    engine, high, chunks = formula(
+        f"vcf-upgrade.{sls}",
+        component_type=ctype,
+        target_version=target,
+        schedule_for_later=False,
+    )
+    called, result = execute(engine, high)
+    if ctype == "HOST":
+        expected = ["vcf-upgrade-host-domain-1-upgrade"]
+        upgrade_function = "host_clusters_upgraded"
+    else:
+        expected = [
+            f"vcf-upgrade-{slug}-{step}" for step in ("validate", "precheck", "upgrade", "report")
+        ]
+        upgrade_function = "component_upgraded"
+    assert called == [RELEASE_ID, *expected]
+    assert all(result[state_id]["result"] is True for state_id in called)
+
+    (upgrade,) = [chunk for chunk in chunks if chunk["fun"] == upgrade_function]
+    assert upgrade.get("component_type") == (None if ctype == "HOST" else ctype)
+    assert upgrade["target_version"] == target
+    assert upgrade["schedule_for_later"] is False
+
+
+def test_single_host_pillar_passes_selectors_and_scheduled_execution(formula):
+    options = {"cluster_name": "management", "personality_name": "existing"}
+    scheduled_timestamp = "2099-01-01T12:00:00Z"
+    _, _, chunks = formula(
+        "vcf-upgrade.host",
+        component_type="HOST",
+        target_version="9.0.0-123",
+        options=options,
+        schedule_for_later=True,
+        scheduled_timestamp=scheduled_timestamp,
+    )
+    stages = host_stages(chunks)
+    assert set(stages) == HOST_STAGES
+    assert all(stage["options"] == options for stage in stages.values())
+    upgrade = stages["component_upgraded"]
+    assert upgrade["schedule_for_later"] is True
+    assert upgrade["scheduled_timestamp"] == scheduled_timestamp
+
+
+def test_single_edge_pillar_passes_the_edge_scope_to_each_stage(formula):
+    _, _, chunks = formula(
+        "vcf-upgrade.nsx-edge",
+        component_type="NSX_EDGE",
+        target_version="9.1.0-123",
+        options={"cluster_name": "Edge: workload #2"},
+        schedule_for_later=False,
+    )
+    stages = host_stages(chunks)
+    assert set(stages) == HOST_STAGES
+    assert all(
+        stage["options"] == {"cluster_name": "Edge: workload #2"} for stage in stages.values()
+    )
+
+
 def test_full_workflow_without_enabled_components_does_not_prepare_release(formula):
     engine, high, _ = formula("vcf-upgrade.vcf-upgrade", [component("SDDC_MANAGER", enabled=False)])
     called, result = execute(engine, high)
@@ -330,51 +405,3 @@ def test_domain_release_remains_independently_callable(formula):
     engine, _, chunks = formula("vcf-upgrade.domain-release", [])
     assert [chunk["__id__"] for chunk in chunks] == [RELEASE_ID]
     assert not ancestors(engine, RELEASE_ID)
-
-
-@pytest.mark.parametrize("ctype,slug", list(COMPONENTS.items()))
-@pytest.mark.parametrize("standalone", [True, False], ids=["standalone", "full"])
-def test_single_component_pillar_runs_only_selected_component(formula, ctype, slug, standalone):
-    sls = slug if standalone else "vcf-upgrade"
-    target = "9.0.0-123"
-    engine, high, chunks = formula(
-        f"vcf-upgrade.{sls}",
-        component_type=ctype,
-        target_version=target,
-        schedule_for_later=False,
-    )
-    called, result = execute(engine, high)
-    if ctype == "HOST":
-        expected = ["vcf-upgrade-host-domain-1-upgrade"]
-        upgrade_function = "host_clusters_upgraded"
-    else:
-        expected = [
-            f"vcf-upgrade-{slug}-{step}" for step in ("validate", "precheck", "upgrade", "report")
-        ]
-        upgrade_function = "component_upgraded"
-    assert called == [RELEASE_ID, *expected]
-    assert all(result[state_id]["result"] is True for state_id in called)
-
-    (upgrade,) = [chunk for chunk in chunks if chunk["fun"] == upgrade_function]
-    assert upgrade.get("component_type") == (None if ctype == "HOST" else ctype)
-    assert upgrade["target_version"] == target
-    assert upgrade["schedule_for_later"] is False
-
-
-def test_single_host_pillar_passes_selectors_and_scheduled_execution(formula):
-    options = {"cluster_name": "management", "personality_name": "existing"}
-    scheduled_timestamp = "2099-01-01T12:00:00Z"
-    _, _, chunks = formula(
-        "vcf-upgrade.host",
-        component_type="HOST",
-        target_version="9.0.0-123",
-        options=options,
-        schedule_for_later=True,
-        scheduled_timestamp=scheduled_timestamp,
-    )
-    stages = host_stages(chunks)
-    assert set(stages) == HOST_STAGES
-    assert all(stage["options"] == options for stage in stages.values())
-    upgrade = stages["component_upgraded"]
-    assert upgrade["schedule_for_later"] is True
-    assert upgrade["scheduled_timestamp"] == scheduled_timestamp
