@@ -8,6 +8,7 @@ from datetime import datetime
 from datetime import timezone
 from urllib.parse import urlsplit
 
+from saltext.vcf.clients import vcf_upgrade_api
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcConnectionError
 from saltext.vcf.utils.vcf_upgrade_transport import SddcHttpError
@@ -645,13 +646,7 @@ class VcfUpgradeProvider:
                 for spec in resources
             ):
                 continue
-            nsx = upgrade.get("nsxtUpgradeUserInputSpec") or {}
-            options = nsx.get("nsxtUpgradeOptions") or {}
-            if (
-                options.get("isDatapathApplianceUpgrade") is True
-                and options.get("isEdgeOnlyUpgrade") is not True
-                and not nsx.get("nsxtEdgeClusterUpgradeSpecs")
-            ):
+            if self.api.edge_upgrade_completed(upgrade.get("nsxtUpgradeUserInputSpec") or {}):
                 return upgrade_id
         return None
 
@@ -749,9 +744,9 @@ class VcfUpgradeProvider:
         esx_upgrade_failure_retry_delay=300,
         esx_quick_patch_mode=None,
     ):
-        if _component(component_type) == "NSX_EDGE":
-            # Datapath (Edge) phase only. VCF 9.0+ rejects isEdgeOnlyUpgrade=true, so the
-            # management plane is skipped via isMpUpgrade=false instead.
+        nsx_edge = _component(component_type) == "NSX_EDGE"
+        if nsx_edge:
+            # Datapath (Edge) phase only. Skip the management plane with isMpUpgrade=false.
             nsx_mp_upgrade = False
             nsx_datapath_appliance_upgrade = True
             nsx_edge_only_upgrade = False
@@ -767,8 +762,9 @@ class VcfUpgradeProvider:
         draft_mode = boolean(draft_mode, "draft_mode")
         if component_type == "SDDC_MANAGER" and draft_mode:
             raise CommandExecutionError("SDDC_MANAGER does not support draft mode")
-        if component_type != "SDDC_MANAGER" and not draft_mode:
-            raise CommandExecutionError("NSX, VCENTER and HOST require draft mode and prechecks")
+        # Direct vCenter creation starts the upgrade. The orchestrator runs the precheck first.
+        if component_type not in {"SDDC_MANAGER", "VCENTER"} and not draft_mode:
+            raise CommandExecutionError("NSX and HOST require draft mode and prechecks")
         resource_type = "CLUSTER" if component_type == "HOST" else "DOMAIN"
         if component_type == "HOST" and (not cluster_id or not personality_id):
             raise CommandExecutionError("HOST upgrade requires cluster_id and personality_id")
@@ -810,11 +806,6 @@ class VcfUpgradeProvider:
             raise CommandExecutionError("At least one NSX upgrade phase must be enabled")
         spec = {"resourceId": cluster_id if component_type == "HOST" else domain_id}
         if component_type == "HOST":
-            if esx_silence_vsan_hcl_during_upgrade is not None:
-                raise CommandExecutionError(
-                    "esx_silence_vsan_hcl_during_upgrade is unsupported by the VCF API; "
-                    "use esx_enforce_hcl_validation to configure HCL validation"
-                )
             spec.update(
                 {
                     "type": "CLUSTER",
@@ -833,6 +824,10 @@ class VcfUpgradeProvider:
                     },
                 }
             )
+            if esx_silence_vsan_hcl_during_upgrade is not None:
+                spec["esxUpgradeOptionsSpec"].update(
+                    self.api.host_vsan_hcl_options(esx_silence_vsan_hcl_during_upgrade)
+                )
             if esx_quick_patch_mode is not None:
                 spec["esxUpgradeOptionsSpec"]["quickPatchOptions"] = {
                     "quickPatchMode": esx_quick_patch_mode
@@ -860,20 +855,15 @@ class VcfUpgradeProvider:
             if not fqdn:
                 raise CommandExecutionError(f"No nsxtCluster.vipFqdn found for domain {domain_id}")
             payload["nsxtUpgradeUserInputSpecs"] = [
-                {
-                    "nsxtId": fqdn,
-                    "nsxtUpgradeOptions": {
-                        "isMpUpgrade": boolean(nsx_mp_upgrade),
-                        "isDatapathApplianceUpgrade": boolean(nsx_datapath_appliance_upgrade),
-                        "isEdgeOnlyUpgrade": boolean(nsx_edge_only_upgrade),
-                        "isHostClustersUpgradeParallel": boolean(
-                            nsx_host_clusters_upgrade_parallel
-                        ),
-                        "isEdgeClustersUpgradeParallel": boolean(
-                            nsx_edge_clusters_upgrade_parallel
-                        ),
-                    },
-                }
+                self.api.nsx_upgrade_spec(
+                    fqdn,
+                    edge=nsx_edge,
+                    mp=boolean(nsx_mp_upgrade),
+                    datapath=boolean(nsx_datapath_appliance_upgrade),
+                    edge_only=boolean(nsx_edge_only_upgrade),
+                    host_parallel=boolean(nsx_host_clusters_upgrade_parallel),
+                    edge_parallel=boolean(nsx_edge_clusters_upgrade_parallel),
+                )
             ]
         elif component_type == "VCENTER":
             # When omitted, SDDC Manager selects the mechanism for the versions.
@@ -944,7 +934,7 @@ class VcfUpgradeProvider:
             "response": resp,
         }
 
-    def execute_upgrade(self, upgrade_id, schedule_for_later=None, scheduled_timestamp=None):
+    def execute_upgrade(self, upgrade_id, schedule_for_later=False, scheduled_timestamp=None):
         _id(upgrade_id, "upgrade_id")
         schedule_for_later = validate_schedule(
             schedule_for_later, scheduled_timestamp, required=True
@@ -982,6 +972,28 @@ class VcfUpgradeProvider:
 
     def retry_upgrade(self, task_id):
         return self.client.patch(f"/v1/tasks/{_id(task_id, 'task_id')}", {})
+
+    def manager_version(self):
+        """Return the (major, minor) version of the connected SDDC Manager."""
+        managers = self.client.elements("/v1/sddc-managers")
+        host = urlsplit(self.client.base_url).hostname or ""
+        matching = [
+            manager
+            for manager in managers
+            if str(manager.get("fqdn") or "").rstrip(".").lower() == host.rstrip(".").lower()
+        ]
+        # An IP address or DNS alias need not appear as the inventory FQDN. A
+        # single manager is unambiguous; do not guess when inventory has several.
+        if not matching and len(managers) == 1:
+            matching = managers
+        if len(matching) != 1 or not matching[0].get("version"):
+            raise CommandExecutionError("Cannot determine SDDC Manager API version for upgrade")
+        return _version(matching[0]["version"])[0][:2]
+
+    @property
+    def api(self):
+        """Read the manager version for each use: an upgrade can change it during a run."""
+        return vcf_upgrade_api.for_version(self.manager_version())
 
     def ensure_resource_idle(self, resource_id):
         """Reject overlapping submissions while SDDC Manager reports work on the resource."""
@@ -1088,22 +1100,7 @@ class VcfUpgradeProvider:
                     )
             if component_type in {"NSX_T_MANAGER", "NSX_EDGE"}:
                 nsx = detail.get("nsxtUpgradeUserInputSpec") or {}
-                phase = nsx.get("nsxtUpgradeOptions") or {}
-                expected = {
-                    "isMpUpgrade": component_type != "NSX_EDGE"
-                    and boolean(options.get("nsx_mp_upgrade", True)),
-                    "isDatapathApplianceUpgrade": component_type == "NSX_EDGE"
-                    or boolean(options.get("nsx_datapath_appliance_upgrade", False)),
-                    "isEdgeOnlyUpgrade": component_type != "NSX_EDGE"
-                    and boolean(options.get("nsx_edge_only_upgrade", False)),
-                }
-                if not all(isinstance(phase.get(k), bool) for k in expected):
-                    raise CommandExecutionError(f"Cannot confirm NSX phase for upgrade {uid}")
-                if (
-                    any(phase[k] != v for k, v in expected.items())
-                    or nsx.get("nsxtEdgeClusterUpgradeSpecs")
-                    or nsx.get("nsxtHostClusterUpgradeSpecs")
-                ):
+                if not self.api.nsx_phase_matches(uid, nsx, component_type, options):
                     continue
             matches[uid] = dict(detail, id=uid)
         if len(matches) > 1:
