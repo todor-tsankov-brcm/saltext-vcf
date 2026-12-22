@@ -1,5 +1,6 @@
 """Regression tests for API payloads, fail-closed execution and safe resume."""
 
+import errno
 import json
 from contextlib import nullcontext
 from copy import deepcopy
@@ -3714,6 +3715,28 @@ def test_manager_lock_blocks_second_worker_before_discovery(workflow, tmp_path):
         provider.find_bundle.assert_not_called()
         provider.create_upgrade.assert_not_called()
     assert _run_sequence(other, ["SDDC_MANAGER"], "9.1.0-123")["changed"]
+
+
+def test_manager_lock_uses_windows_byte_range_lock(workflow, monkeypatch):
+    orch, _ = workflow
+    windows_lock = Mock(LK_NBLCK=2, LK_UNLCK=0)
+    monkeypatch.setattr(orchestration, "fcntl", None)
+    monkeypatch.setattr(orchestration, "msvcrt", windows_lock)
+    monkeypatch.delattr(orchestration.os, "O_NOFOLLOW", raising=False)
+
+    with orch.manager_lock():
+        fd = windows_lock.locking.call_args.args[0]
+        windows_lock.locking.assert_called_once_with(fd, windows_lock.LK_NBLCK, 1)
+    assert windows_lock.locking.call_args_list == [
+        call(fd, windows_lock.LK_NBLCK, 1),
+        call(fd, windows_lock.LK_UNLCK, 1),
+    ]
+
+    windows_lock.locking.reset_mock()
+    windows_lock.locking.side_effect = PermissionError(errno.EACCES, "locked")
+    with pytest.raises(ERROR, match="Another VCF upgrade"), orch.manager_lock():
+        pytest.fail("A contended lock must not enter the context")
+    assert windows_lock.locking.call_count == 1
 
 
 def test_host_cluster_lock_covers_discovery(workflow, monkeypatch):

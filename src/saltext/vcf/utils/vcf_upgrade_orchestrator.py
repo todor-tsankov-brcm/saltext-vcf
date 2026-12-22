@@ -1,6 +1,6 @@
 """Serial VCF upgrade orchestration using live SDDC Manager inventory."""
 
-import fcntl
+import errno
 import hashlib
 import inspect
 import json
@@ -11,6 +11,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # Windows uses byte-range locks.
+    fcntl = None
+    import msvcrt
+else:
+    msvcrt = None
 
 from saltext.vcf.clients.vcf_upgrade import ACTIVE_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import FAIL_PRECHECK
@@ -139,17 +147,28 @@ class VcfUpgradeOrchestrator:
         # acquire locks on different inodes for the same manager.
         fd = os.open(
             self.lock_dir / f"{key}.lock",
-            os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW,
+            os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+                if fcntl is None:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if not isinstance(exc, BlockingIOError) and (
+                    fcntl is not None or exc.errno != errno.EACCES
+                ):
+                    raise
                 raise CommandExecutionError(
                     f"Another VCF upgrade on this minion is using {host}"
                 ) from None
-            yield
+            try:
+                yield
+            finally:
+                if fcntl is None:
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         finally:
             os.close(fd)
 
