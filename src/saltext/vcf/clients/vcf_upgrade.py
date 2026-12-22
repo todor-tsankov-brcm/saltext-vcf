@@ -44,6 +44,8 @@ REPLACEABLE_UPGRADE_FAILURES = {
 COMPONENTS = {"SDDC_MANAGER", "HCX", "NSX_T_MANAGER", "NSX_EDGE", "VCENTER", "HOST"}
 # NSX_EDGE is a sequence/user-facing component; SDDC Manager upgrades it through the NSX bundle.
 API_COMPONENT = {"NSX_EDGE": "NSX_T_MANAGER"}
+# (component, requested image type, depot bundle type) eligible for UNKNOWN verification.
+UNKNOWN_IMAGE_CATALOG_FALLBACKS = {("SDDC_MANAGER", "PATCH", "SDDC_MANAGER")}
 
 
 def _version(value):
@@ -141,6 +143,11 @@ def _matching_components(bundle, component_type, image_type):
     ]
 
 
+def bundle_target_version(bundle):
+    """Return the execution target without changing the depot's bundle version."""
+    return bundle.get("_sddc_patch_target_version", bundle.get("version"))
+
+
 def _id(value, name):
     if not value or not re.fullmatch(r"[A-Za-z0-9_.:-]+", str(value)):
         raise CommandExecutionError(f"A valid {name} is required")
@@ -230,12 +237,12 @@ class VcfUpgradeProvider:
         component_type = _api_component(component_type)
         bundles = self.client.elements("/v1/bundles")
         matches = {}
-        for b in bundles:
-            if not _matching_components(b, component_type, image_type):
-                continue
-            if not _version_match(release_version, b.get("version")):
-                continue
-            matches[b.get("version")] = b
+        for bundle in self._upgrade_bundles(
+            bundles, component_type, image_type, target_version=release_version
+        ):
+            version = bundle_target_version(bundle)
+            if _version_match(release_version, version):
+                matches[version] = bundle
 
         def build(v):
             m = re.search(r"-(\d+)", str(v))
@@ -246,6 +253,74 @@ class VcfUpgradeProvider:
             d = str(matches[v].get("releasedDate") or "")[:10]
             result.append(f"{v} (released {d})" if d else v)
         return result
+
+    def _release_catalog_versions(self, image_type):
+        """Index raw catalog versions by component, image type, and bundle ID."""
+        try:
+            releases = self.client.elements(
+                "/v1/releases/vcf/release-components",
+                {"imageType": image_type, "lifecycleManagedBy": "SDDC_MANAGER_VCF"},
+            )
+        except SddcHttpError as exc:
+            if exc.status_code not in {404, 501}:
+                raise
+            return {}
+
+        versions = {}
+        for release in releases:
+            for component in release.get("components") or []:
+                component_name = component.get("name")
+                if not component_name:
+                    continue
+                for version in component.get("versions") or []:
+                    product_version = version.get("productVersion")
+                    if not product_version:
+                        continue
+                    artifacts = version.get("artifacts") or {}
+                    for bundle in artifacts.get("bundles") or []:
+                        bundle_id = bundle.get("id")
+                        if bundle_id and bundle.get("type") == image_type:
+                            key = (component_name, image_type, bundle_id)
+                            versions.setdefault(key, set()).add(product_version)
+        return versions
+
+    def _upgrade_bundles(self, bundles, component_type, image_type, *, target_version=None):
+        """Match depot bundles, using the release catalog for supported UNKNOWN entries."""
+        catalog = None
+        for bundle in bundles:
+            typed = _matching_components(bundle, component_type, image_type)
+            bundle_spec = (component_type, image_type, bundle.get("type"))
+            if bundle_spec not in UNKNOWN_IMAGE_CATALOG_FALLBACKS:
+                if typed:
+                    yield bundle
+                continue
+
+            components = [
+                item
+                for item in bundle.get("components") or []
+                if (item.get("type") or item.get("softwareType")) == component_type
+            ]
+            if len(components) != 1:
+                continue
+            component = components[0]
+            version = component.get("toVersion")
+            try:
+                target = _version(version)
+            except CommandExecutionError:
+                if typed:
+                    yield bundle
+                continue
+            if typed:
+                yield {**bundle, "_sddc_patch_target_version": version}
+            elif component.get("imageType") == "UNKNOWN" and target[1] and bundle.get("id"):
+                if not _version_match(target_version, version):
+                    continue
+                if catalog is None:
+                    catalog = self._release_catalog_versions(image_type)
+                key = (component_type, image_type, bundle["id"])
+                versions = catalog.get(key, ())
+                if any(_version(product_version) == target for product_version in versions):
+                    yield {**bundle, "_sddc_patch_target_version": version}
 
     def depot_sync_info(self):
         """Return the SDDC Manager depot sync status (``syncStatus``, ``errorMessage``)."""
@@ -292,14 +367,14 @@ class VcfUpgradeProvider:
             return None
         component_type = _api_component(component_type)
         bundles = self.client.elements("/v1/bundles")
-        matches = []
-        for b in bundles:
-            if not _matching_components(b, component_type, image_type):
-                continue
-            if not _version_match(target_version, b.get("version")):
-                continue
-            matches.append(b)
-        versions = {b.get("version") for b in matches}
+        matches = [
+            bundle
+            for bundle in self._upgrade_bundles(
+                bundles, component_type, image_type, target_version=target_version
+            )
+            if _version_match(target_version, bundle_target_version(bundle))
+        ]
+        versions = {bundle_target_version(bundle) for bundle in matches}
         if len(versions) > 1:
             raise CommandExecutionError(
                 f"Multiple {component_type} bundle versions match {target_version}: {sorted(versions)}; "
@@ -319,11 +394,10 @@ class VcfUpgradeProvider:
         """Return the newest bundle of a component in the depot, or ``None``."""
         component_type = _api_component(component_type)
         best, best_key = None, None
-        for b in self.client.elements("/v1/bundles"):
-            if not _matching_components(b, component_type, image_type):
-                continue
+        bundles = self.client.elements("/v1/bundles")
+        for b in self._upgrade_bundles(bundles, component_type, image_type):
             try:
-                parts, build = _version(b.get("version"))
+                parts, build = _version(bundle_target_version(b))
             except CommandExecutionError:
                 continue  # a bundle with a non-release version cannot be ranked
             key = (
@@ -435,27 +509,6 @@ class VcfUpgradeProvider:
     def domain_release(self, domain_id):
         return self.client.get(f"/v1/releases/domains/{_id(domain_id, 'domain_id')}")
 
-    @staticmethod
-    def _release_matches(current, target_release):
-        if current.get("targetVersion") == target_release:
-            return True
-        if any(
-            current.get(key)
-            for key in (
-                "targetVersion",
-                "targetSddcManagerVersion",
-                "targetVxRailVersion",
-                "patches",
-                "isCustomizedBom",
-                "upgradeSequence",
-            )
-        ):
-            raise CommandExecutionError(
-                "Domain has a conflicting or partially configured release plan; "
-                "review it in SDDC Manager before preparing target_release"
-            )
-        return False
-
     def _release_scope(self, domain_id):
         domain = self.client.get(f"/v1/domains/{domain_id}")
         if domain.get("id") != domain_id:
@@ -506,14 +559,25 @@ class VcfUpgradeProvider:
     def prepare_domain_release(
         self, target_release, domain_id, *, dry_run=False, timeout=7200, interval=60
     ):
-        """Validate and save an empty domain plan without starting an upgrade."""
+        """Reconcile the domain's saved target release without starting an upgrade."""
         validate_target_release(target_release)
         domain_id = _id(domain_id, "domain_id")
         poll_settings(timeout, interval)
         dry_run = boolean(dry_run)
         current = self.domain_release(domain_id)
-        if self._release_matches(current, target_release):
+        if current.get("targetVersion") == target_release:
             return {"changed": False, "domainId": domain_id, "targetRelease": target_release}
+        if (
+            current.get("isCustomizedBom")
+            or current.get("upgradeSequence")
+            or current.get("targetVxRailVersion")
+            or not current.get("targetVersion")
+            and (current.get("patches") or current.get("targetSddcManagerVersion"))
+        ):
+            raise CommandExecutionError(
+                "The selected domain has a customized or incomplete release plan. "
+                "Review the plan in SDDC Manager before changing target_release."
+            )
         self._release_scope(domain_id)
         if dry_run:
             return {"changed": True, "domainId": domain_id, "targetRelease": target_release}
@@ -605,7 +669,7 @@ class VcfUpgradeProvider:
         return {
             "domainId": domain_id,
             "bundleId": b["id"],
-            "targetVersion": b.get("version"),
+            "targetVersion": bundle_target_version(b),
             "releasedDate": b.get("releasedDate"),
             "sddcManager": urlsplit(self.client.base_url).hostname,
             "resourceId": resource,
@@ -650,24 +714,14 @@ class VcfUpgradeProvider:
                 return upgrade_id
         return None
 
-    def inapplicable_reason(
-        self,
-        component_type,
-        domain_id,
-        target_version,
-        cluster_id=None,
-        *,
-        bundle_id=None,
-    ):
-        """Return why a component needs no upgrade, or ``None`` when it should run.
-
-        A component is skipped when it is not part of the domain (no HCX, NSX, or vCenter,
-        or an unknown cluster) or its inventory already reports the bundle's target version.
-        """
+    def component_absence_reason(self, component_type, domain_id, cluster_id=None):
+        """Return the inventory reason an upgrade component is absent, if any."""
         ctype = _component(component_type)
+        if ctype == "SDDC_MANAGER":
+            return None
         domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
-        if ctype == "HCX":
-            return None if domain.get("hcxManagers") else "HCX is not deployed in the domain"
+        if ctype == "HCX" and not domain.get("hcxManagers"):
+            return "HCX is not deployed in the domain"
         if ctype in {"NSX_T_MANAGER", "NSX_EDGE"} and not (domain.get("nsxtCluster") or {}).get(
             "id"
         ):
@@ -683,6 +737,22 @@ class VcfUpgradeProvider:
                 raise
             if (cluster.get("domain") or {}).get("id") != domain_id:
                 return f"cluster {cluster_id} is not in the domain"
+        return None
+
+    def inapplicable_reason(
+        self,
+        component_type,
+        domain_id,
+        target_version,
+        cluster_id=None,
+        *,
+        bundle_id=None,
+    ):
+        """Return why the component is absent or already at the bundle's target."""
+        ctype = _component(component_type)
+        reason = self.component_absence_reason(ctype, domain_id, cluster_id)
+        if reason or ctype == "HCX":
+            return reason
         if not bundle_id:
             bundle = self.find_bundle(ctype, target_version, image_type="PATCH")
             if not bundle:
@@ -1015,7 +1085,10 @@ class VcfUpgradeProvider:
                 continue
             bid = _id(row.get("bundleId"), "bundle_id")
             bundle = self.client.get(f"/v1/bundles/{bid}")
-            if not _matching_components(bundle, _api_component(component_type), "PATCH"):
+            bundle = next(
+                self._upgrade_bundles([bundle], _api_component(component_type), "PATCH"), None
+            )
+            if bundle is None:
                 continue
             upgrade = self.find_upgrade(domain_id, bid, component_type, options)
             if upgrade and upgrade["status"] not in SUCCESS_UPGRADE | FAIL_UPGRADE:
@@ -1265,6 +1338,10 @@ class VcfUpgradeProvider:
         versions = {c.get("toVersion") for c in _matching_components(b, component_type, "PATCH")}
         if len(versions) == 1 and None not in versions:
             return versions.pop()
+        if not versions:
+            bundle = next(self._upgrade_bundles([b], component_type, "PATCH"), None)
+            if bundle:
+                return bundle_target_version(bundle)
         raise CommandExecutionError(
             f"Bundle {bundle_id} has no {component_type} component target version"
         )
