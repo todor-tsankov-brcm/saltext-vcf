@@ -28,6 +28,13 @@ FAIL_UPGRADE = {
     "COMPLETED_WITH_INVALID_DATA",
 }
 BUNDLE_TERMINAL = {"SUCCESSFUL", "FAILED", "CANCELLED"}
+REPLACEABLE_UPGRADE_FAILURES = {
+    "FAILED",
+    "COMPLETED_WITH_FAILURE",
+    "COMPLETED_WITH_INVALID_DATA",
+    "TIMEDOUT",
+    "ERROR",
+}
 
 
 COMPONENTS = {"SDDC_MANAGER", "HCX", "NSX_T_MANAGER", "NSX_EDGE", "VCENTER", "HOST"}
@@ -710,6 +717,9 @@ class VcfUpgradeProvider:
     def upgrade_status(self, upgrade_id):
         return self.client.get(f"/v1/upgrades/{_id(upgrade_id, 'upgrade_id')}")
 
+    def retry_upgrade(self, task_id):
+        return self.client.patch(f"/v1/tasks/{_id(task_id, 'task_id')}", {})
+
     def ensure_resource_idle(self, resource_id):
         """Reject overlapping submissions while SDDC Manager reports work on the resource."""
         for task in self.client.elements(
@@ -778,6 +788,9 @@ class VcfUpgradeProvider:
             detail = self.upgrade_status(uid)
             if detail.get("bundleId") != bundle_id:
                 raise CommandExecutionError(f"Cannot confirm bundle for upgrade {uid}")
+            # A cancelled attempt is history on a subsequent run, not work to resume.
+            if detail.get("status") == "CANCELLED":
+                continue
             resources = detail.get("resourceUpgradeSpecs") or []
             if not resources or not all(r.get("resourceId") for r in resources):
                 raise CommandExecutionError(f"Cannot confirm resource scope for upgrade {uid}")
@@ -790,6 +803,20 @@ class VcfUpgradeProvider:
                 continue
             if len(resources) != 1:
                 raise CommandExecutionError(f"Upgrade {uid} includes additional resources")
+            if detail.get("status") in REPLACEABLE_UPGRADE_FAILURES:
+                task_id = _id(detail.get("taskId") or uid, "task_id")
+                task = self.client.get(f"/v1/tasks/{task_id}")
+                if (
+                    task.get("id") != task_id
+                    or str(task.get("status") or "").upper() != "FAILED"
+                    or not isinstance(task.get("isRetryable"), bool)
+                ):
+                    raise CommandExecutionError(
+                        f"Cannot determine retryability of failed upgrade {uid} task {task_id}"
+                    )
+                if not task["isRetryable"]:
+                    continue
+                detail = dict(detail, _retryable_task_id=task_id)
             if component_type == "HOST" and options.get("personality_id"):
                 personality_id = (resources[0].get("personalitySpec") or {}).get("personalityId")
                 if personality_id != options["personality_id"]:

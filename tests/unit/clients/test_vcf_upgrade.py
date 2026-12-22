@@ -993,7 +993,9 @@ def test_latest_bundle_picks_newest_build_of_component(provider):
 
 
 def _stage(orch, name, stage):
-    return orch.sequence([{"type": name}], "9.1.0-123", stage=stage)
+    return orch.sequence(
+        [{"type": name, "schedule_for_later": False}], "9.1.0-123", stage=stage
+    )
 
 
 def test_host_sls_stages_use_discovered_personality(workflow, monkeypatch):
@@ -2046,6 +2048,214 @@ def test_future_depot_image_type_matches_only_requested_component_and_build(prov
         ]
         == "future"
     )
+
+
+@pytest.mark.parametrize("via_task", [False, True])
+@pytest.mark.parametrize("component", ["VCENTER", "HOST"])
+def test_cancelled_upgrade_is_not_recovered(provider, via_task, component):
+    task = {
+        "id": "task",
+        "resources": [
+            {"type": "BUNDLE", "resourceId": "bundle-1"},
+            {"type": "UPGRADE_ID", "resourceId": "cancelled"},
+        ],
+    }
+    provider.client.elements.side_effect = [
+        [] if via_task else [{"id": "cancelled", "bundleId": "bundle-1"}],
+        [task] if via_task else [],
+    ]
+    # The cancelled upgrade has no resource details. Its options can differ.
+    provider.client.get.return_value = {
+        "id": "cancelled",
+        "bundleId": "bundle-1",
+        "status": "CANCELLED",
+    }
+    options = {"cluster_id": "cluster"} if component == "HOST" else {}
+    assert provider.find_upgrade("domain", "bundle-1", component, options) is None
+
+
+@pytest.mark.parametrize("status", ["DRAFT", "INPROGRESS", "CANCELLING", "COMPLETED_WITH_SUCCESS"])
+def test_cancelled_history_does_not_hide_current_upgrade(provider, status):
+    provider.client.elements.side_effect = [[{"id": "old"}, {"id": "current"}], []]
+    details = {
+        "old": {"id": "old", "bundleId": "bundle-1", "status": "CANCELLED"},
+        "current": {
+            "id": "current",
+            "bundleId": "bundle-1",
+            "status": status,
+            "resourceType": "CLUSTER",
+            "resourceUpgradeSpecs": [
+                {"resourceId": "cluster", "personalitySpec": {"personalityId": "image"}}
+            ],
+        },
+    }
+    provider.upgrade_status = Mock(side_effect=lambda uid: details[uid])
+    options = {"cluster_id": "cluster", "personality_id": "image"}
+    assert provider.find_upgrade("domain", "bundle-1", "HOST", options) == details["current"]
+
+
+def test_cancelled_upgrade_during_polling_still_fails(provider):
+    provider.upgrade_status = Mock(return_value={"status": "CANCELLED"})
+    with pytest.raises(ERROR, match="ended with CANCELLED"):
+        provider.wait_upgrade("upgrade", timeout=30, interval=1)
+
+
+def _failed_upgrade(provider, task, component="VCENTER", uid="failed"):
+    resource = "cluster" if component == "HOST" else "domain"
+    provider.client.elements.side_effect = [[{"id": uid}], []]
+    provider.upgrade_status = Mock(
+        return_value={
+            "id": uid,
+            "bundleId": "bundle-1",
+            "status": "COMPLETED_WITH_FAILURE",
+            "resourceType": "CLUSTER" if component == "HOST" else "DOMAIN",
+            "resourceUpgradeSpecs": [{"resourceId": resource}],
+        }
+    )
+    provider.client.get.return_value = task
+    options = {"cluster_id": "cluster"} if component == "HOST" else {}
+    return api.VcfUpgradeProvider.find_upgrade(provider, "domain", "bundle-1", component, options)
+
+
+@pytest.mark.parametrize("component", ["VCENTER", "HOST"])
+def test_nonretryable_failed_upgrade_is_history(provider, component):
+    task = {"id": "failed", "status": "FAILED", "isRetryable": False}
+    assert _failed_upgrade(provider, task, component) is None
+    provider.client.get.assert_called_once_with("/v1/tasks/failed")
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        {"id": "failed", "status": "IN_PROGRESS", "isRetryable": False},
+        {"id": "failed", "status": "FAILED"},
+        {"id": "other", "status": "FAILED", "isRetryable": False},
+    ],
+)
+def test_failed_upgrade_with_uncertain_task_blocks_replacement(provider, task):
+    with pytest.raises(ERROR, match="Cannot determine retryability"):
+        _failed_upgrade(provider, task)
+
+
+def test_retryable_failure_remains_recoverable(provider):
+    task = {"id": "failed", "status": "FAILED", "isRetryable": True}
+    assert _failed_upgrade(provider, task)["id"] == "failed"
+
+
+def _retryable_failure(provider):
+    """Detect the failed upgrade with the real provider, as SDDC Manager reports it."""
+    task = {"id": "old", "status": "FAILED", "isRetryable": True}
+    record = _failed_upgrade(provider, task, uid="old")
+    provider.client.elements.side_effect = None
+    provider.client.get.return_value = {}
+    return record
+
+
+def test_retryable_failed_upgrade_is_prechecked_and_retried(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = _retryable_failure(provider)
+    result = _stage(orch, "VCENTER", "precheck")
+    assert result["data"]["sequence"][0]["status"] == "PRECHECK_COMPLETED"
+    provider.client.patch.assert_not_called()
+    provider.find_precheck.return_value = "run-1"
+    provider.precheck_status = Mock(return_value={"status": "COMPLETED", "failed": False})
+    result = _stage(orch, "VCENTER", "upgrade")
+    assert result["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
+    provider.client.patch.assert_called_once_with("/v1/tasks/old", {})
+    provider.create_upgrade.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["upgrade", "all"])
+def test_retryable_failure_is_not_retried_against_an_approved_schedule(workflow, stage):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = _retryable_failure(provider)
+    spec = {
+        "type": "VCENTER",
+        "target_version": "9.1.0-123",
+        "schedule_for_later": True,
+        "scheduled_timestamp": "2999-01-01T00:00:00Z",
+    }
+    with pytest.raises(ERROR, match="can only be retried now"):
+        orch.sequence([spec], stage=stage, domain_id="domain-1")
+    provider.client.patch.assert_not_called()
+    provider.start_precheck.assert_not_called()
+
+
+def test_lost_retry_reply_resumes_the_running_upgrade(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = _retryable_failure(provider)
+    provider.client.patch.side_effect = transport.SddcConnectionError("lost reply")
+    provider.upgrade_status = Mock(return_value={"status": "IN_PROGRESS"})
+    result = _stage(orch, "VCENTER", "upgrade")
+    assert result["data"]["sequence"][0]["status"] == "UPGRADE_COMPLETED"
+    provider.client.patch.assert_called_once_with("/v1/tasks/old", {})
+    provider.ensure_resource_idle.assert_called_once_with("domain-1")
+    provider.create_upgrade.assert_not_called()
+
+
+def test_unknown_retry_result_does_not_create_another_upgrade(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = _retryable_failure(provider)
+    provider.client.patch.side_effect = transport.SddcConnectionError("lost reply")
+    provider.upgrade_status = Mock(return_value={"status": "COMPLETED_WITH_FAILURE"})
+    with pytest.raises(ERROR, match="Retry outcome unknown"):
+        _stage(orch, "VCENTER", "upgrade")
+    provider.client.patch.assert_called_once()
+    provider.create_upgrade.assert_not_called()
+
+
+def test_retryable_failure_does_not_retry_when_precheck_fails(workflow):
+    orch, provider = workflow
+    provider.find_upgrade.return_value = _retryable_failure(provider)
+    provider.wait_precheck.return_value = {"failed": True, "issues": []}
+    with pytest.raises(ERROR, match="Precheck failed"):
+        _stage(orch, "VCENTER", "upgrade")
+    provider.client.patch.assert_not_called()
+    provider.create_upgrade.assert_not_called()
+
+
+@pytest.mark.parametrize("old_status", ["CANCELLED", "COMPLETED_WITH_FAILURE"])
+def test_terminal_host_is_replaced_with_new_draft_and_prechecked(workflow, old_status):
+    orch, provider = workflow
+    provider.find_upgrade = api.VcfUpgradeProvider.find_upgrade.__get__(provider)
+    provider.inapplicable_reason = Mock(return_value=None)
+    records = {
+        "old": {
+            "id": "old",
+            "bundleId": "bundle-1",
+            "status": old_status,
+            "resourceType": "CLUSTER",
+            "resourceUpgradeSpecs": [{"resourceId": "cluster"}],
+        }
+    }
+    provider.client.get.return_value = {"id": "old", "status": "FAILED", "isRetryable": False}
+    provider.client.elements.side_effect = lambda path, *args: (
+        [{"id": uid} for uid in records] if path == "/v1/upgrades" else []
+    )
+    provider.upgrade_status = Mock(side_effect=lambda uid: records[uid])
+
+    def create(**kwargs):
+        records["new"] = {
+            "id": "new",
+            "bundleId": "bundle-1",
+            "status": "DRAFT",
+            "resourceType": "CLUSTER",
+            "resourceUpgradeSpecs": [
+                {"resourceId": "cluster", "personalitySpec": {"personalityId": "image"}}
+            ],
+        }
+        return {"upgradeId": "new", "draftModeUsed": True}
+
+    provider.create_upgrade.side_effect = create
+    component = {"type": "HOST", "options": {"cluster_id": "cluster", "personality_id": "image"}}
+    orch.sequence([component], "9.1.0-123", stage="validate")
+    provider.create_upgrade.assert_not_called()
+    orch.sequence([component], "9.1.0-123", stage="precheck")
+    provider.create_upgrade.assert_called_once()
+    provider.start_precheck.assert_called_once_with(
+        "new", "domain-1", "bundle-1", "HOST"
+    )
+    provider.execute_upgrade.assert_not_called()
 
 
 def test_recover_upgrade_via_bundle_task_and_check_nsx_phase(provider):
