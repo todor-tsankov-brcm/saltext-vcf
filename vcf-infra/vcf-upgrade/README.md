@@ -87,6 +87,7 @@ An unset value means the field is omitted; the server determines its behavior.
 | HOST | `parallel_upgrade` | `true` | Request parallel upgrade. |
 | HOST | `esx_enable_quickboot`, `esx_enable_quick_patch`, `esx_evacuate_offline_vms` | `true` | Control the corresponding ESXi upgrade options. |
 | HOST | `esx_enforce_hcl_validation` | `false` | Request HCL validation enforcement during ESXi remediation. |
+| HOST | `esx_silence_vsan_hcl_during_upgrade` | unset | Control temporary silencing of vSAN HCL alarms on SDDC Manager 9.1. The server defaults to `true` when omitted. |
 | HOST | `esx_pre_remediation_power_action` | `DO_NOT_CHANGE_VMS_POWER_STATE` | VM power action before remediation. |
 | HOST | `esx_upgrade_failure_action` | `RETRY` | Action on upgrade failure. |
 | HOST | `esx_upgrade_failure_retry_count`, `esx_upgrade_failure_retry_delay` | `3`, `300` | Retry count and delay passed to SDDC Manager. |
@@ -102,7 +103,8 @@ saltext.vcf:
       esx_enforce_hcl_validation: false
 ```
 
-The unsupported `esx_silence_vsan_hcl_during_upgrade` option is rejected.
+SDDC Manager 9.0 accepts `esx_enforce_hcl_validation` and rejects explicit
+`esx_silence_vsan_hcl_during_upgrade` values.
 Explicit quick-patch modes must be returned by SDDC Manager to resume a draft.
 
 For `NSX_EDGE`, the workflow selects the datapath phase and overrides the
@@ -190,6 +192,8 @@ Set `domain_name` or `domain_id` only in `vcf_upgrade` configuration.
 All sequence components use that domain. If both are set, `domain_id` takes precedence.
 Set `schedule_for_later: false` to approve immediate execution, or
 set it to `true` and supply a future, timezone-qualified `scheduled_timestamp`.
+Set `draft_mode: false` on a vCenter entry to submit it directly after prechecks.
+This is the default with SDDC Manager 9.0, which does not support vCenter drafts.
 
 Prechecks still run for each component and a failed precheck stops the run.
 See [configuration and recovery](../../docs/topics/vcf-upgrade.md) before deployment.
