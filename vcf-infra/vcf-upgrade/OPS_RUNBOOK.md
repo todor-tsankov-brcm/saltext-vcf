@@ -1,10 +1,10 @@
 # Running a VCF upgrade from the Ops appliance
 
 This runbook covers deploying the `saltext-vcf` wheel and the `vcf-upgrade` formula onto the
-Ops appliance (the Salt minion), then running `salt-call` there to upgrade SDDC Manager, NSX,
+Salt minion with access to SDDC Manager, then running `salt-call` there to upgrade SDDC Manager, NSX,
 vCenter and ESXi hosts through SDDC Manager.
 
-Supported components: `SDDC_MANAGER`, `HCX`, `NSX_T_MANAGER`, `NSX_EDGE`, `VCENTER`, `HOST`.
+Supported components: `SDDC_MANAGER`, `HCX`, `NSX`, `NSX_T_MANAGER`, `NSX_EDGE`, `VCENTER`, `HOST`.
 
 > **A real run starts a real upgrade.** SDDC Manager upgrades commit immediately, and NSX,
 > vCenter and host upgrades reboot appliances or hosts. Always do a `test=True` run first and
@@ -157,15 +157,17 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 |---|---|
 | `SDDC_MANAGER` | none |
 | `HCX` | none. Runs after `SDDC_MANAGER` and before `NSX_T_MANAGER`. Uses a draft upgrade with prechecks. Post-upgrade validation checks only that the domain is `ACTIVE`, not the HCX version. |
-| `NSX_T_MANAGER` | `"options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}`. The defaults upgrade the management plane only; set the options to what you intend. |
-| `NSX_EDGE` | none. Datapath (Edge) phase of the NSX bundle (management plane skipped; SDDC Manager 9.0 uses its Edge-only option instead); **must run after the ESX host (`HOST`) upgrade**. |
+| `NSX` | Combines the management-plane and Edge upgrade stages in one operation. The late Salt state reports on completion. |
+| `NSX_T_MANAGER` | Runs the management-plane phase separately. |
+| `NSX_EDGE` | Runs the Edge or domain datapath phase separately. For workflows that finalize NSX in this phase, run it even when the domain has zero Edge clusters. |
 | `VCENTER` | SDDC Manager selects the upgrade mechanism unless `vcenter_upgrade_mechanism` is supplied. Optional temporary networking uses `"vcenter_network_mode": "AUTOMATIC"` or `"STATIC"`, which also needs `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask` and `vcenter_temporary_gateway`. See the [component options](README.md#component-options). |
 | `HOST` | Omit `clusters` to upgrade all clusters in the selected domain, or select clusters by SDDC Manager `cluster_id` or exact `cluster_name`. Configure the vCenter connection in pillar. The selected bundle determines the ESXi build unless a matching `esx_version` is supplied. |
 
 ### Several components in one command
 
-A `sequence` always runs in the fixed order **SDDC_MANAGER, HCX, NSX_T_MANAGER, VCENTER, HOST, NSX_EDGE**,
-whatever order you list. Only the components you list run.
+A `sequence` runs the selected components in the fixed order **SDDC_MANAGER,
+HCX, NSX or NSX_T_MANAGER, VCENTER, HOST, NSX_EDGE**. Select the combined or
+separate NSX operations according to the target workflow.
 
 ```bash
 salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
@@ -177,8 +179,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
       "sequence": [
         {"type": "SDDC_MANAGER",  "target_version": "<release>-<build>", "schedule_for_later": false},
         {"type": "HCX",           "target_version": "<release>-<build>", "schedule_for_later": false},
-        {"type": "NSX_T_MANAGER", "target_version": "<release>-<build>", "schedule_for_later": false,
-         "options": {"nsx_mp_upgrade": true, "nsx_datapath_appliance_upgrade": false}},
+        {"type": "NSX_T_MANAGER", "target_version": "<release>-<build>", "schedule_for_later": false},
         {"type": "VCENTER",       "target_version": "<release>-<build>", "schedule_for_later": false},
         {"type": "HOST",          "target_version": "<release>-<build>", "schedule_for_later": false,
          "clusters": [{"cluster_id": "<SDDC Manager cluster UUID>"}]},
@@ -189,7 +190,7 @@ salt-call --local state.apply vcf-upgrade.vcf-upgrade test=True pillar='{
 }'
 ```
 
-- **`NSX_EDGE` must run after the ESX host upgrade.** SDDC Manager keeps the NSX datapath (Edge)
+- **Run the split workflow's `NSX_EDGE` phase after the ESX host upgrade.** SDDC Manager keeps the NSX datapath
   phase `PENDING` until the hosts are upgraded; submitting it earlier fails with
   `UPGRADE_SPEC_BUNDLE_NOT_AVAILABLE`. Use the same NSX `target_version` as `NSX_T_MANAGER`. When run
   on its own, check that `GET /v1/upgradables/domains/<domain-id>` shows `NSX_T_DATAPLANE` as

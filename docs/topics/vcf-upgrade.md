@@ -197,14 +197,8 @@ enclosing `target_version` fallback. Direct component calls require an explicit
 `target_version` argument. Set `domain_id` or `domain_name` only on the enclosing
 `vcf_upgrade` configuration; all sequence components use that domain.
 
-On SDDC Manager 9.0, Salt sends an empty Edge cluster selection for the NSX
-Manager phase and uses the Edge-only option for the later NSX Edge phase. This
-separation relies on SDDC Manager's data-plane optimization workflow. The 9.0
-upgrade detail API does not distinguish an omitted Edge selection from an
-explicitly empty selection, so do not reuse drafts created with a different
-selection for the Manager phase. On 9.0, `NSX_T_MANAGER` must include the
-management plane and rejects `nsx_edge_only_upgrade`; use `NSX_EDGE` for the
-Edge phase.
+`NSX` combines the management-plane and Edge upgrade stages in one operation.
+`NSX_T_MANAGER` and `NSX_EDGE` expose those stages separately.
 
 ```yaml
 saltext.vcf:
@@ -215,9 +209,6 @@ saltext.vcf:
       - type: NSX_T_MANAGER
         target_version: "9.1.0-12345678"
         schedule_for_later: false
-        options:
-          nsx_mp_upgrade: true
-          nsx_datapath_appliance_upgrade: false
       - type: VCENTER
         target_version: "9.1.0-23456789"
         schedule_for_later: false
@@ -242,10 +233,11 @@ salt-call state.single vcf_upgrade.sequence_completed name=vcf-lifecycle
 ```
 
 With `vcf-infra/` in file roots, `state.apply vcf-upgrade.vcf-upgrade` runs one SLS per
-component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order,
-using SDDC Manager applicability and resource status. The SLS can skip unconfigured
-or absent components and work SDDC Manager confirms is complete for the requested scope. Validation fails when an applicable component has no matching PATCH
-bundle.
+component (`sddc-manager`, `hcx`, `nsx-manager`, `vcenter`, `host`, `nsx-edge`) in that order.
+Salt resolves the requested PATCH bundle and checks for matching work. SDDC
+Manager decides eligibility through its native upgrade operations. Salt test mode
+previews the request without creating a draft. A draft is a server-side upgrade
+record used to run prechecks before execution.
 A rerun resumes where the last run stopped. The
 HOST SLS resolves the ESXi image version from the selected HOST bundle unless the cluster
 specifies `esx_version`. It imports the image before creating the upgrade draft. See the
@@ -268,7 +260,8 @@ so a distant schedule can time out locally while the remote upgrade remains sche
 Rerun with the same endpoint, domain, target and options. The workflow queries upgrade
 history and check sets before submitting work. It resumes a matching draft or active
 upgrade and verifies completion through current applicability and inventory health.
-For NSX Edge, this uses the selected bundle and Edge cluster scope, plus Edge health.
+For domain-wide NSX datapath, completion includes finalization and health checks
+for any Edge clusters.
 During a sequence that upgrades SDDC Manager, later components use its API after
 that upgrade completes. A preview can report their applicability as deferred.
 Inspect the reported remote

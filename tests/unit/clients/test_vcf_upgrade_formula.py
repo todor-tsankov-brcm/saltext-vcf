@@ -21,7 +21,6 @@ COMPONENTS = {
 RELEASE_ID = "vcf-upgrade-domain-release"
 UPGRADE_FUNCTIONS = (
     "domain_release_prepared",
-    "component_validated",
     "component_prechecked",
     "component_upgraded",
     "component_reported",
@@ -133,11 +132,34 @@ def host_stages(chunks):
 
 
 HOST_STAGES = {
-    "component_validated",
     "component_prechecked",
     "component_upgraded",
     "component_reported",
 }
+
+
+def test_nsx_datapath_runs_from_domain_nsx_pillar_without_an_edge_selector(formula):
+    _, _, chunks = formula(
+        "vcf-upgrade.nsx-edge",
+        [component("NSX_T_MANAGER"), component("NSX_EDGE")],
+        target_release="9.1.0.0",
+    )
+    stages = host_stages(chunks)
+    assert set(stages) == HOST_STAGES
+    assert all(chunk["component_type"] == "NSX_EDGE" for chunk in stages.values())
+    assert all(chunk["domain_name"] == "workload" for chunk in stages.values())
+    assert all(chunk["options"] == {} for chunk in stages.values())
+
+
+def test_combined_nsx_pillar_runs_early_upgrade_and_late_read_only_report(formula):
+    sequence = [component("NSX")]
+    _, _, manager = formula("vcf-upgrade.nsx-manager", sequence)
+    _, _, late = formula("vcf-upgrade.nsx-edge", sequence)
+    assert set(host_stages(manager)) == HOST_STAGES - {"component_reported"}
+    [report] = [chunk for chunk in late if chunk["state"] == "vcf_upgrade"]
+    assert report["fun"] == "component_reported"
+    assert report["component_type"] == "NSX"
+    assert report["skip_inapplicable"] is False
 
 
 @pytest.mark.parametrize(
@@ -228,11 +250,11 @@ def test_host_cluster_names_with_yaml_punctuation_preserve_selectors_and_order(f
     )
     images = [chunk for chunk in chunks if chunk["fun"] == "host_image_imported"]
     assert [image["options"]["cluster_name"] for image in images] == names
-    (first_report,) = [
+    (first_report,) = (
         chunk["__id__"]
         for chunk in chunks
         if chunk["fun"] == "component_reported" and chunk["options"]["cluster_name"] == names[0]
-    ]
+    )
     assert first_report in ancestors(engine, images[1]["__id__"])
 
 
@@ -269,8 +291,7 @@ def test_full_workflow_prepares_once_before_all_components(formula, sequence):
             expected.append("vcf-upgrade-host-domain-1-upgrade")
         else:
             expected.extend(
-                f"vcf-upgrade-{slug}-{step}"
-                for step in ("validate", "precheck", "upgrade", "report")
+                f"vcf-upgrade-{slug}-{step}" for step in ("precheck", "upgrade", "report")
             )
     if "HOST" in selected:
         expected.append("vcf-upgrade-configuration")
@@ -296,14 +317,12 @@ def test_single_component_pillar_runs_only_selected_component(formula, ctype, sl
             expected.append("vcf-upgrade-configuration")
         upgrade_function = "host_clusters_upgraded"
     else:
-        expected = [
-            f"vcf-upgrade-{slug}-{step}" for step in ("validate", "precheck", "upgrade", "report")
-        ]
+        expected = [f"vcf-upgrade-{slug}-{step}" for step in ("precheck", "upgrade", "report")]
         upgrade_function = "component_upgraded"
     assert called == [RELEASE_ID, *expected]
     assert all(result[state_id]["result"] is True for state_id in called)
 
-    (upgrade,) = [chunk for chunk in chunks if chunk["fun"] == upgrade_function]
+    (upgrade,) = (chunk for chunk in chunks if chunk["fun"] == upgrade_function)
     assert upgrade.get("component_type") == (None if ctype == "HOST" else ctype)
     assert upgrade["target_version"] == target
     assert upgrade["schedule_for_later"] is False
@@ -357,7 +376,7 @@ def test_preparation_failure_blocks_all_dependent_operations(formula, slug):
     called, result = execute(engine, high, fail=RELEASE_ID)
     assert called == [RELEASE_ID]
     first_component = "sddc-manager" if slug == "vcf-upgrade" else slug
-    assert result[f"vcf-upgrade-{first_component}-validate"]["result"] is False
+    assert result[f"vcf-upgrade-{first_component}-precheck"]["result"] is False
     assert result[f"vcf-upgrade-{first_component}-upgrade"]["result"] is False
 
 
@@ -408,7 +427,7 @@ def test_test_mode_passes_dry_run_to_preparation_and_component_operations(formul
     }
     result = engine.call_high(high)
     assert isinstance(result, dict), result
-    assert execution.call_count == 5
+    assert execution.call_count == 4
     assert all(call.kwargs["dry_run"] is True for call in execution.call_args_list)
     assert all(row["result"] is not False for row in result.values())
 
