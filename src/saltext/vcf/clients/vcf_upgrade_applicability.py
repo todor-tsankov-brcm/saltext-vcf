@@ -1,22 +1,7 @@
 """Interpret SDDC Manager's release, upgrade and resource views for one request."""
 
-from dataclasses import dataclass
-
+from saltext.vcf.clients.vcf_upgrade_api import Assessment
 from saltext.vcf.utils.vcf_upgrade_transport import CommandExecutionError
-
-
-@dataclass(frozen=True)
-class Assessment:
-    status: str
-    source: str
-
-    def check(self, component, domain, bundle, *, direct=False):
-        if self.status in {"BLOCKED", "PENDING", "IN_PROGRESS"} or (
-            direct and self.status != "AVAILABLE"
-        ):
-            raise CommandExecutionError(
-                f"{component} bundle {bundle} in domain {domain}: {self.status} from {self.source}"
-            )
 
 
 def _unique(rows, source):
@@ -94,46 +79,6 @@ def _host_work_remaining(client, domain, bundle_id, cluster_id):
     )
 
 
-def _nsx(client, domain, bundle_id, groups, *, edge_cluster_id=None):
-    path = f"/v1/upgradables/domains/{domain}/nsxt"
-    data = client.get(path, {"bundleId": bundle_id})
-    if data.get("domainId") not in (None, domain) or data.get("bundleId") not in (None, bundle_id):
-        raise CommandExecutionError(f"Mismatched NSX upgrade resources for {domain}/{bundle_id}")
-    resources = []
-    for group in groups:
-        if edge_cluster_id is not None and group != "nsxtEdgeClusters":
-            continue
-        value = data.get(group)
-        if group == "nsxtFinalize" and value is None:
-            continue
-        if group in {"nsxtHostClusters", "nsxtEdgeClusters"}:
-            if not isinstance(value, list):
-                return Assessment("DEFERRED", path)
-            if any(not isinstance(resource, dict) or not resource.get("id") for resource in value):
-                raise CommandExecutionError(f"Invalid {group} in {path}")
-            if edge_cluster_id is not None:
-                value = [resource for resource in value if resource["id"] == edge_cluster_id]
-                if len(value) != 1:
-                    raise CommandExecutionError(
-                        f"Cannot verify NSX Edge cluster {edge_cluster_id} in {path}"
-                    )
-            resources.extend(value)
-        else:
-            resources.append(value)
-    if not resources or not all(resources):
-        return Assessment("DEFERRED", path)
-    if edge_cluster_id is None and data.get("nsxtUpgradeCoordinator"):
-        resources.append(data["nsxtUpgradeCoordinator"])
-    statuses = {resource.get("upgradeStatus") for resource in resources}
-    if not statuses <= {"AVAILABLE", "COMPLETED", "SCHEDULED", "INPROGRESS", "ERROR"}:
-        raise CommandExecutionError(f"Invalid resource upgrade status from {path}")
-    if "ERROR" in statuses:
-        return Assessment("BLOCKED", path)
-    if statuses & {"SCHEDULED", "INPROGRESS"}:
-        return Assessment("IN_PROGRESS", path)
-    return Assessment("AVAILABLE" if "AVAILABLE" in statuses else "COMPLETED", path)
-
-
 def assess(provider, component, domain, bundle, options, *, completed=False):
     """Check current applicability independently of the local inventory version."""
     client = provider.client
@@ -142,11 +87,10 @@ def assess(provider, component, domain, bundle, options, *, completed=False):
     if component == "SDDC_MANAGER":
         return _manager(client, bid, completed=completed)
 
-    nsx = component in {"NSX_EDGE", "NSX_T_MANAGER"}
-    groups = provider.api.nsx_resources(component, options) if nsx else ()
-    expected = component
-    if nsx:
-        expected = "NSX_T_DATAPLANE" if "nsxtFinalize" in groups else "NSX_T_MANAGER"
+    nsx = component in {"NSX", "NSX_EDGE", "NSX_T_MANAGER"}
+    api = provider.api if nsx else None
+    requires_resource_status = nsx and api.nsx_requires_resource_status(component)
+    expected = api.nsx_bundle_type(component) if nsx else component
     path = f"/v1/bundles/domains/{domain}"
     row = _unique(
         [
@@ -169,8 +113,9 @@ def assess(provider, component, domain, bundle, options, *, completed=False):
         "FAILED",
     }:
         raise CommandExecutionError(f"Unknown bundle applicability {status} from {path}")
-    if status in {"PENDING", "IN_PROGRESS"}:
-        return Assessment(status, path)
+    pending = Assessment(status, path) if status in {"PENDING", "IN_PROGRESS"} else None
+    if pending and not requires_resource_status:
+        return pending
 
     system = "/v1/system/upgradables"
     available = False
@@ -197,17 +142,36 @@ def assess(provider, component, domain, bundle, options, *, completed=False):
                 empty_host_pending = True
                 continue
             if item.get("status") in {"PENDING", "SCHEDULED", "IN_PROGRESS"}:
-                return Assessment("PENDING", system)
+                pending = Assessment("PENDING", system)
+                if not requires_resource_status:
+                    return pending
             available |= item.get("status") == "AVAILABLE"
     terminal = status in {"SUCCESS", "NOT_NEEDED"} and row.get("isPartiallyUpgraded") is not True
     if nsx:
-        return _nsx(
-            client,
+        edge_cluster_id = options.get("cluster_id") if component == "NSX_EDGE" else None
+        terminal_scope = (
+            terminal
+            and row.get("isPartiallyUpgraded") is False
+            and not available
+            and not pending
+            and edge_cluster_id is None
+        )
+        decision = api.assess_nsx_resources(
+            provider,
+            component,
             domain,
             bid,
-            groups,
-            edge_cluster_id=options.get("cluster_id") if component == "NSX_EDGE" else None,
+            edge_cluster_id=edge_cluster_id,
+            terminal_scope=terminal_scope,
+            row=row,
+            pending=pending,
+            available=available,
+            completed=completed,
+            bundle_path=path,
         )
+        if pending and decision.status in {"AVAILABLE", "DEFERRED"}:
+            return pending
+        return decision
     if component == "HOST":
         if not downloaded:
             return Assessment("DEFERRED", "/v1/upgrades/preview requires a downloaded bundle")

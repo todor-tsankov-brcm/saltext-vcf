@@ -9,10 +9,9 @@ depot:
 sequence:
   - type: SDDC_MANAGER
   - type: HCX
+  - type: NSX
+    enabled: false
   - type: NSX_T_MANAGER
-    options:
-      nsx_mp_upgrade: true
-      nsx_datapath_appliance_upgrade: false
   - type: VCENTER
   - type: HOST
   - type: NSX_EDGE

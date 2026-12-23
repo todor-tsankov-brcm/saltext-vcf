@@ -1,4 +1,9 @@
-{# NSX Edge (datapath; after the ESX hosts) upgrade. Run alone with state.apply vcf-upgrade.nsx-edge, or as part of the full ordered
-   upgrade. Skipped when not configured, absent from the domain, or already at the target. #}
+{# After ESXi, report on the combined NSX operation or run the separate datapath and
+   finalization phase. SDDC Manager determines whether work remains. #}
 {% from "vcf-upgrade/component.jinja" import component with context %}
+{% from "vcf-upgrade/map.jinja" import by_type with context %}
+{% if by_type.get("NSX") %}
+{{ component("nsx-edge", "NSX", report_only=true) }}
+{% else %}
 {{ component("nsx-edge", "NSX_EDGE") }}
+{% endif %}

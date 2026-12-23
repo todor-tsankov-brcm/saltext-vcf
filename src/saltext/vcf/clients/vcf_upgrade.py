@@ -54,9 +54,17 @@ REPLACEABLE_UPGRADE_FAILURES = {
 }
 
 
-COMPONENTS = {"SDDC_MANAGER", "HCX", "NSX_T_MANAGER", "NSX_EDGE", "VCENTER", "HOST"}
-# NSX_EDGE is a sequence/user-facing component; SDDC Manager upgrades it through the NSX bundle.
-API_COMPONENT = {"NSX_EDGE": "NSX_T_MANAGER"}
+COMPONENTS = {
+    "SDDC_MANAGER",
+    "HCX",
+    "NSX",
+    "NSX_T_MANAGER",
+    "NSX_EDGE",
+    "VCENTER",
+    "HOST",
+}
+NSX_COMPONENTS = {"NSX", "NSX_T_MANAGER", "NSX_EDGE"}
+API_COMPONENT = {"NSX": "NSX_T_MANAGER", "NSX_EDGE": "NSX_T_MANAGER"}
 # (component, requested image type, depot bundle type) eligible for UNKNOWN verification.
 UNKNOWN_IMAGE_CATALOG_FALLBACKS = {("SDDC_MANAGER", "PATCH", "SDDC_MANAGER")}
 
@@ -579,7 +587,10 @@ class VcfUpgradeProvider:
                     ) from exc
                 task_id = new.pop()
         self.client.wait_task(
-            task_id, timeout=timeout, interval=interval, collection=CONFIG_RECONCILIATIONS_PATH
+            task_id,
+            timeout=timeout,
+            interval=interval,
+            collection=CONFIG_RECONCILIATIONS_PATH,
         )
         return {**result, "taskId": task_id}
 
@@ -640,7 +651,11 @@ class VcfUpgradeProvider:
         dry_run = boolean(dry_run)
         current = self.domain_release(domain_id)
         if current.get("targetVersion") == target_release:
-            return {"changed": False, "domainId": domain_id, "targetRelease": target_release}
+            return {
+                "changed": False,
+                "domainId": domain_id,
+                "targetRelease": target_release,
+            }
         if (
             current.get("isCustomizedBom")
             or current.get("upgradeSequence")
@@ -654,7 +669,11 @@ class VcfUpgradeProvider:
             )
         self._release_scope(domain_id)
         if dry_run:
-            return {"changed": True, "domainId": domain_id, "targetRelease": target_release}
+            return {
+                "changed": True,
+                "domainId": domain_id,
+                "targetRelease": target_release,
+            }
         path = f"/v1/releases/domains/{domain_id}"
         body = {"targetVersion": target_release}
         validation = self.client.post(f"{path}/validations", body, expected=(202,))
@@ -722,9 +741,7 @@ class VcfUpgradeProvider:
             raise CommandExecutionError(f"Cannot verify selected domain {domain_id}")
         if ctype == "HCX" and not domain.get("hcxManagers"):
             return "HCX is not deployed in the domain"
-        if ctype in {"NSX_T_MANAGER", "NSX_EDGE"} and not (domain.get("nsxtCluster") or {}).get(
-            "id"
-        ):
+        if ctype in NSX_COMPONENTS and not (domain.get("nsxtCluster") or {}).get("id"):
             return "NSX is not deployed in the domain"
         if ctype == "VCENTER" and not domain.get("vcenters"):
             return "the domain has no vCenter"
@@ -769,9 +786,6 @@ class VcfUpgradeProvider:
         scheduled_timestamp=None,
         cluster_id=None,
         personality_id=None,
-        nsx_mp_upgrade=True,
-        nsx_datapath_appliance_upgrade=False,
-        nsx_edge_only_upgrade=False,
         nsx_host_clusters_upgrade_parallel=False,
         nsx_edge_clusters_upgrade_parallel=False,
         vcenter_upgrade_mechanism=None,
@@ -793,12 +807,8 @@ class VcfUpgradeProvider:
         esx_upgrade_failure_retry_delay=300,
         esx_quick_patch_mode=None,
     ):
-        nsx_edge = _component(component_type) == "NSX_EDGE"
-        if nsx_edge:
-            # Datapath (Edge) phase only. Skip the management plane with isMpUpgrade=false.
-            nsx_mp_upgrade = False
-            nsx_datapath_appliance_upgrade = True
-            nsx_edge_only_upgrade = False
+        requested_component = _component(component_type)
+        nsx_edge = requested_component == "NSX_EDGE"
         component_type = _api_component(component_type)
         _id(domain_id, "domain_id")
         _id(bundle_id, "bundle_id")
@@ -849,10 +859,6 @@ class VcfUpgradeProvider:
                 raise CommandExecutionError(
                     "vcenter_temporary_* addresses require vcenter_network_mode=STATIC"
                 )
-        if component_type == "NSX_T_MANAGER" and not (
-            boolean(nsx_mp_upgrade) or boolean(nsx_datapath_appliance_upgrade)
-        ):
-            raise CommandExecutionError("At least one NSX upgrade phase must be enabled")
         spec = {"resourceId": cluster_id if component_type == "HOST" else domain_id}
         if component_type == "HOST":
             spec.update(
@@ -900,24 +906,23 @@ class VcfUpgradeProvider:
         if component_type == "HOST":
             payload["parallelUpgrade"] = boolean(parallel_upgrade)
         elif component_type == "NSX_T_MANAGER":
+            api = self.api
             fqdn = self._nsxt_fqdn(domain_id)
             if not fqdn:
                 raise CommandExecutionError(f"No nsxtCluster.vipFqdn found for domain {domain_id}")
             payload["nsxtUpgradeUserInputSpecs"] = [
-                self.api.nsx_upgrade_spec(
+                api.nsx_upgrade_spec(
                     fqdn,
-                    edge=nsx_edge,
-                    mp=boolean(nsx_mp_upgrade),
-                    datapath=boolean(nsx_datapath_appliance_upgrade),
-                    edge_only=boolean(nsx_edge_only_upgrade),
+                    requested_component,
+                    edge_cluster_id=(
+                        _id(cluster_id, "cluster_id")
+                        if nsx_edge and cluster_id is not None
+                        else None
+                    ),
                     host_parallel=boolean(nsx_host_clusters_upgrade_parallel),
                     edge_parallel=boolean(nsx_edge_clusters_upgrade_parallel),
                 )
             ]
-            if nsx_edge and cluster_id is not None:
-                payload["nsxtUpgradeUserInputSpecs"][0]["nsxtEdgeClusterUpgradeSpecs"] = [
-                    {"edgeClusterId": _id(cluster_id, "cluster_id")}
-                ]
         elif component_type == "VCENTER":
             # When omitted, SDDC Manager selects the mechanism for the versions.
             v = {"resourceId": domain_id}
@@ -952,7 +957,7 @@ class VcfUpgradeProvider:
         component_type,
         **options,
     ):
-        """Create from the same validated payload used by read-only preflight."""
+        """Submit the request for SDDC Manager to validate and create."""
         payload = self.build_upgrade_payload(
             domain_id, bundle_id, target_version, component_type, **options
         )
@@ -964,17 +969,6 @@ class VcfUpgradeProvider:
                 required=True,
                 future=True,
             )
-        assessment = self.assess_upgrade(
-            component_type, domain_id, {"id": bundle_id, "downloadStatus": "SUCCESSFUL"}, options
-        )
-        if assessment.status == "COMPLETED":
-            return {
-                "changed": False,
-                "status": "COMPLETED",
-                "skipped": True,
-                "source": assessment.source,
-            }
-        assessment.check(component_type, domain_id, bundle_id, direct=not draft_mode)
         resp = self.client.post("/v1/upgrades", payload)
         task_id = resp.get("id")
         upgrade_id = None
@@ -1067,7 +1061,8 @@ class VcfUpgradeProvider:
             bid = _id(row.get("bundleId"), "bundle_id")
             bundle = self.client.get(f"/v1/bundles/{bid}")
             bundle = next(
-                self._upgrade_bundles([bundle], _api_component(component_type), "PATCH"), None
+                self._upgrade_bundles([bundle], _api_component(component_type), "PATCH"),
+                None,
             )
             if bundle is None:
                 continue
@@ -1082,6 +1077,9 @@ class VcfUpgradeProvider:
 
     def find_upgrade(self, domain_id, bundle_id, component_type, options):
         """Recover a single upgrade for this domain, bundle, resource and NSX phase."""
+        nsx_api = self.api if component_type in NSX_COMPONENTS else None
+        if nsx_api:
+            nsx_api.nsx_bundle_type(component_type)
         matches = {}
         scope = options.get("cluster_id") if component_type == "HOST" else domain_id
         rows = self.client.elements("/v1/upgrades", {"domainId": domain_id, "bundleId": bundle_id})
@@ -1132,9 +1130,9 @@ class VcfUpgradeProvider:
                 continue
             if len(resources) != 1:
                 raise CommandExecutionError(f"Upgrade {uid} includes additional resources")
-            if component_type in {"NSX_T_MANAGER", "NSX_EDGE"}:
+            if nsx_api:
                 nsx = detail.get("nsxtUpgradeUserInputSpec") or {}
-                if not self.api.nsx_phase_matches(uid, nsx, component_type, options):
+                if not nsx_api.nsx_phase_matches(uid, nsx, component_type, options):
                     continue
             if detail.get("status") in REPLACEABLE_UPGRADE_FAILURES:
                 task_id = _id(detail.get("taskId") or uid, "task_id")
@@ -1189,21 +1187,13 @@ class VcfUpgradeProvider:
                 return None
         return match
 
-    @staticmethod
-    def validate_recovered_options(upgrade, payload):
+    def validate_recovered_options(self, upgrade, payload):
         """Verify requested options against fields returned by the upgrade detail API."""
 
         def confirm(actual, expected, path):
             if isinstance(expected, dict):
                 for field, value in expected.items():
                     confirm((actual or {}).get(field), value, f"{path}.{field}")
-            elif path == "NSX options.nsxtEdgeClusterUpgradeSpecs":
-                if not isinstance(actual, list) or len(actual) != len(expected):
-                    raise CommandExecutionError(
-                        f"Cannot confirm {path} for upgrade {upgrade['id']}"
-                    )
-                for actual_entry, expected_entry in zip(actual, expected):
-                    confirm(actual_entry, expected_entry, path + "[]")
             elif actual != expected:
                 raise CommandExecutionError(f"Cannot confirm {path} for upgrade {upgrade['id']}")
 
@@ -1212,11 +1202,7 @@ class VcfUpgradeProvider:
             expected.pop("resourceId")  # matched through resourceUpgradeSpecs
             confirm(upgrade.get("vcenterUpgradeUserInputSpec"), expected, "vCenter options")
         if payload.get("nsxtUpgradeUserInputSpecs"):
-            confirm(
-                upgrade.get("nsxtUpgradeUserInputSpec"),
-                payload["nsxtUpgradeUserInputSpecs"][0],
-                "NSX options",
-            )
+            self.api.validate_recovered_nsx(upgrade, payload["nsxtUpgradeUserInputSpecs"][0])
         if payload.get("resourceType") == "CLUSTER":
             confirm(
                 upgrade.get("parallelUpgrade"),
@@ -1616,6 +1602,19 @@ class VcfUpgradeProvider:
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise CommandExecutionError(f"Timed out waiting for VCF precheck {check_set_id}")
 
+    def _nsxt_cluster(self, domain):
+        rid = _id((domain.get("nsxtCluster") or {}).get("id"), "NSX cluster id")
+        return self.client.get(f"/v1/nsxt-clusters/{rid}")
+
+    def nsx_system_version_matches(self, domain_id, bundle_id):
+        """Read the NSX system build independently of operational health."""
+        expected = self._component_to_version(bundle_id, "NSX_T_MANAGER")
+        domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
+        actual = self._nsxt_cluster(domain).get("version")
+        return bool(
+            expected and _version(expected)[1] and actual and _version_match(expected, actual)
+        )
+
     def validate_post_upgrade(
         self,
         domain_id,
@@ -1624,17 +1623,19 @@ class VcfUpgradeProvider:
         bundle_id=None,
         cluster_id=None,
         check_version=True,
+        *,
+        completion_confirmed=False,
     ):
         """Verify post-upgrade inventory against the bundle's component target where applicable.
 
-        ``check_version=False`` skips only the version comparison, for an NSX management-plane-only
-        upgrade: SDDC Manager's NSX cluster version is the system version, which NSX moves only at
-        its final ``FINALIZE_UPGRADE`` step.
+        ``check_version=False`` disables the inventory version comparison while
+        keeping component health checks.
         """
         nsx_edge = _component(component_type) == "NSX_EDGE"
         edge_cluster_id = cluster_id if nsx_edge else None
         component_type = _api_component(component_type)
         domain = self.client.get(f"/v1/domains/{_id(domain_id, 'domain_id')}")
+        empty_edge_scope_healthy = False
         if nsx_edge:
             # GLCM verifies the Edge build in the scoped upgrade. The bundle exposes
             # the NSX Manager target, which can have a different build number.
@@ -1664,9 +1665,11 @@ class VcfUpgradeProvider:
             items = [self.resolve_edge_cluster(domain_id, cluster_id=edge_cluster_id)]
         elif nsx_edge:
             items = self._edge_clusters(domain_id)
+            empty_edge_scope_healthy = not items and (
+                completion_confirmed or not self.api.nsx_requires_resource_status("NSX_EDGE")
+            )
         elif component_type == "NSX_T_MANAGER":
-            rid = _id((domain.get("nsxtCluster") or {}).get("id"), "NSX cluster id")
-            items = [self.client.get(f"/v1/nsxt-clusters/{rid}")]
+            items = [self._nsxt_cluster(domain)]
         elif component_type == "VCENTER":
             items = [
                 self.client.get(f"/v1/vcenters/{_id(x.get('id'), 'vCenter id')}")
@@ -1683,7 +1686,7 @@ class VcfUpgradeProvider:
         versions = [
             x.get("esxiVersion") if component_type == "HOST" else x.get("version") for x in items
         ]
-        healthy = bool(items)
+        healthy = bool(items) or empty_edge_scope_healthy
         if check_version:
             healthy = healthy and all(v and _version_match(expected, v) for v in versions)
         healthy = healthy and str(domain.get("status", "")).upper() == "ACTIVE"

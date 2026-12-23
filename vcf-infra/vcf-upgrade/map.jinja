@@ -42,3 +42,6 @@
 {%     set _ = by_type.setdefault(ctype, []).append(entry) %}
 {%   endif %}
 {% endfor %}
+{% if by_type.get('NSX') and (by_type.get('NSX_T_MANAGER') or by_type.get('NSX_EDGE')) %}
+{{ raise('Configure either combined NSX or separate NSX_T_MANAGER and NSX_EDGE entries') }}
+{% endif %}

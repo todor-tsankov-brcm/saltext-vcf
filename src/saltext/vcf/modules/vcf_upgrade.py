@@ -529,7 +529,7 @@ def run(
     """Run/resume one component through download, precheck, execution and verification.
 
     ``stage`` runs one step only: ``image`` (create and import the HOST image),
-    ``validate`` (refreshes the online catalog if enabled), ``precheck`` (bundle, draft and
+    ``validate`` (read-only preview), ``precheck`` (bundle, draft and
     prechecks; never starts the upgrade), ``upgrade`` (execute and wait) or ``report``
     (post-upgrade verification). Each step discovers progress from SDDC Manager.
 
@@ -726,7 +726,12 @@ def run_sequence(
     domain_name=None,
     **kwargs,
 ):
-    """Run/resume an explicitly ordered component sequence.
+    """Run or resume a caller-configured component sequence.
+
+    For combined NSX, provide one ``NSX`` entry. When the sequence includes HOST,
+    verify combined NSX again after the host upgrades. For split NSX, provide
+    ``NSX_T_MANAGER`` and ``NSX_EDGE`` entries. The latter runs after HOST and can
+    finalize a domain with no Edge clusters when the Edge scope is omitted.
 
     CLI Example:
 

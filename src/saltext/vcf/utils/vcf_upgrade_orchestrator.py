@@ -22,6 +22,7 @@ else:
 
 from saltext.vcf.clients.vcf_upgrade import ACTIVE_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import FAIL_PRECHECK
+from saltext.vcf.clients.vcf_upgrade import NSX_COMPONENTS
 from saltext.vcf.clients.vcf_upgrade import SUCCESS_PRECHECK
 from saltext.vcf.clients.vcf_upgrade import SUCCESS_UPGRADE
 from saltext.vcf.clients.vcf_upgrade import VcfUpgradeProvider
@@ -42,6 +43,7 @@ from saltext.vcf.utils.vcf_upgrade_transport import poll_settings
 COMPONENT_ORDER = (
     "SDDC_MANAGER",
     "HCX",
+    "NSX",
     "NSX_T_MANAGER",
     "VCENTER",
     "HOST",
@@ -244,12 +246,13 @@ class VcfUpgradeOrchestrator:
             **self.provider.wait_upgrade(upgrade_id, timeout, interval),
         )
 
-    def _health(self, plan, ctype, options):
-        # An NSX run without the datapath phase stops before FINALIZE_UPGRADE, so the cluster
-        # still reports the pre-upgrade system version.
-        mp_only = ctype == "NSX_T_MANAGER" and not boolean(
-            options.get("nsx_datapath_appliance_upgrade", False)
+    def _health(self, plan, ctype, options, *, stage=None):
+        # NSX completion is assessed separately from inventory health. The NSX
+        # system version advances at finalization.
+        check_version = ctype not in NSX_COMPONENTS or (
+            self.provider.api.nsx_reports_system_version(ctype, stage == "report")
         )
+        completion = {"completion_confirmed": True} if ctype == "NSX_EDGE" else {}
         for attempt in range(1, HEALTH_RETRY_ATTEMPTS + 1):
             try:
                 health = self.provider.validate_post_upgrade(
@@ -258,7 +261,8 @@ class VcfUpgradeOrchestrator:
                     plan["targetVersion"],
                     bundle_id=plan["bundleId"],
                     cluster_id=options.get("cluster_id"),
-                    check_version=not mp_only,
+                    check_version=check_version,
+                    **completion,
                 )
                 break
             except (SddcConnectionError, SddcHttpError) as exc:
@@ -345,7 +349,11 @@ class VcfUpgradeOrchestrator:
 
     def _assess(self, spec, plan, *, completed=False):
         decision = self.provider.assess_upgrade(
-            spec["type"], plan["domainId"], spec["bundle"], spec["options"], completed=completed
+            spec["type"],
+            plan["domainId"],
+            spec["bundle"],
+            spec["options"],
+            completed=completed,
         )
         self.log.info(
             "VCF %s domain=%s bundle=%s resource=%s applicability=%s source=%s",
@@ -358,21 +366,43 @@ class VcfUpgradeOrchestrator:
         )
         return decision
 
+    def _completion(self, spec, plan, *, history=False, required=False):
+        try:
+            decision = self._assess(spec, plan, completed=history)
+        except CommandExecutionError:
+            if required:
+                raise
+            # An unavailable completion check does not decide eligibility to submit.
+            return None
+        if decision.status == "COMPLETED":
+            return decision
+        if required:
+            raise CommandExecutionError(
+                f"{spec['name']}: completion unconfirmed for {plan['bundleId']} "
+                f"({decision.status} from {decision.source})"
+            )
+        return None
+
     def _current_upgrade(self, spec, plan, remote, stage):
         if not remote or remote["status"] not in SUCCESS_UPGRADE:
             return remote
-        decision = self._assess(spec, plan, completed=True)
-        if decision.status == "COMPLETED":
+        if spec["type"] in NSX_COMPONENTS and stage not in {
+            "report",
+            "execute",
+        }:
+            decision = self._assess(spec, plan, completed=True)
+            if decision.status == "AVAILABLE":
+                return None
+            if decision.status != "COMPLETED":
+                raise CommandExecutionError(
+                    f"{spec['name']}: completion unconfirmed for {plan['bundleId']} "
+                    f"({decision.status} from {decision.source})"
+                )
             return remote
-        if stage not in {"report", "execute"} and (
-            decision.status == "AVAILABLE"
-            or (decision.status == "DEFERRED" and spec["submission"].uses_draft)
-        ):
-            return None
-        raise CommandExecutionError(
-            f"{spec['name']}: completion unconfirmed for {plan['bundleId']} "
-            f"({decision.status} from {decision.source})"
+        complete = self._completion(
+            spec, plan, history=True, required=stage in {"report", "execute"}
         )
+        return remote if complete else None
 
     def _component(self, spec, plan, remote, life, stage, create_only):
         ctype, options = spec["type"], spec.get("options") or {}
@@ -390,7 +420,7 @@ class VcfUpgradeOrchestrator:
             result["upgradeId"] = uid
             if status in SUCCESS_UPGRADE:
                 if ctype == "SDDC_MANAGER" or stage in {"all", "report"}:
-                    result["health"] = self._health(plan, ctype, options)
+                    result["health"] = self._health(plan, ctype, options, stage=stage)
                 return dict(result, status="COMPLETED", skipped=True)
             if remote.get("_retryable_task_id"):
                 if stage == "report":
@@ -450,10 +480,6 @@ class VcfUpgradeOrchestrator:
             )
             result["changed"] = downloaded["changed"]
             spec["bundle"] = dict(spec["bundle"], downloadStatus="SUCCESSFUL")
-            decision = self._assess(spec, plan)
-            if decision.status == "COMPLETED":
-                return dict(result, status="COMPLETED", skipped=True, source=decision.source)
-            decision.check(ctype, plan["domainId"], plan["bundleId"])
             if not submission.uses_draft:
                 result["changed"] |= self._precheck(None, plan, ctype, life)
                 if stage == "precheck":
@@ -491,8 +517,6 @@ class VcfUpgradeOrchestrator:
                         "Creation outcome unknown; completion unconfirmed"
                     ) from exc
                 return self._component(spec, plan, recovered, life, stage, create_only)
-            if created.get("skipped"):
-                return dict(result, status="COMPLETED", skipped=True, source=created["source"])
             uid = created["upgradeId"]
             result.update(changed=True, upgradeId=uid, draftModeUsed=created["draftModeUsed"])
             status = "PENDING" if created["draftModeUsed"] else "IN_PROGRESS"
@@ -548,12 +572,16 @@ class VcfUpgradeOrchestrator:
                         cluster.get("cluster_id") or cluster.get("cluster_name", "")
                     )
                     item["options"] = layer_options(
-                        spec.get("options"), {k: v for k, v in cluster.items() if k != "name"}
+                        spec.get("options"),
+                        {k: v for k, v in cluster.items() if k != "name"},
                     )
                     expanded.append(item)
             else:
                 spec.setdefault("name", spec["type"])
                 expanded.append(spec)
+        types = {spec["type"] for spec in expanded}
+        if "NSX" in types and types & {"NSX_T_MANAGER", "NSX_EDGE"}:
+            raise CommandExecutionError("Configure either combined NSX or separate NSX phases")
         keys = set()
         for spec in expanded:
             if spec["name"] in keys:
@@ -642,11 +670,7 @@ class VcfUpgradeOrchestrator:
         expected_upgrade_id=None,
         domain_name=None,
     ):
-        read_only = (
-            boolean(dry_run)
-            or stage == "report"
-            or (stage == "validate" and not boolean(sync_depot))
-        )
+        read_only = boolean(dry_run) or stage in {"validate", "report"}
         with self.manager_lock(read_only=read_only):
             return self._sequence(
                 components,
@@ -708,7 +732,11 @@ class VcfUpgradeOrchestrator:
             raise CommandExecutionError("Executing a draft requires one component")
         manager_precedes = False
         for spec in expanded:
-            spec["after_manager"] = manager_precedes and stage in {"all", "validate", "upgrade"}
+            spec["after_manager"] = manager_precedes and stage in {
+                "all",
+                "validate",
+                "upgrade",
+            }
             manager_precedes |= spec["type"] == "SDDC_MANAGER" and not create_only
             if spec["after_manager"]:
                 spec["schedule_for_later"] = validate_schedule(
@@ -766,7 +794,7 @@ class VcfUpgradeOrchestrator:
             scoped.append(spec)
         deferred = [spec for spec in scoped if spec["after_manager"]]
         scoped = [spec for spec in scoped if not spec["after_manager"]]
-        if scoped and boolean(sync_depot) and not dry_run and stage not in {"report", "execute"}:
+        if scoped and boolean(sync_depot) and not validating and stage not in {"report", "execute"}:
             self._sync_depot(life["depot_sync_timeout_seconds"], life["poll_interval_seconds"])
         for spec in scoped:
             if spec["target_version"] == "latest":
@@ -775,7 +803,9 @@ class VcfUpgradeOrchestrator:
                 )
                 if spec["requires_timing"] and spec["active_bundle"] is None:
                     validate_schedule(
-                        spec["schedule_for_later"], spec.get("scheduled_timestamp"), future=True
+                        spec["schedule_for_later"],
+                        spec.get("scheduled_timestamp"),
+                        future=True,
                     )
         pending = []
         for spec in scoped:
@@ -792,7 +822,11 @@ class VcfUpgradeOrchestrator:
                     )
                     if reason:
                         results.append(
-                            {"component": spec["name"], "reason": reason, "skipped": True}
+                            {
+                                "component": spec["name"],
+                                "reason": reason,
+                                "skipped": True,
+                            }
                         )
                         continue
                 raise CommandExecutionError(
@@ -854,22 +888,19 @@ class VcfUpgradeOrchestrator:
             ):
                 remote = None
             if not remote:
-                decision = self._assess(spec, plan)
-                if decision.status == "COMPLETED":
+                complete = self._completion(spec, plan, required=stage == "report")
+                if complete:
                     result = {
                         "component": spec["name"],
                         **plan,
                         "status": "COMPLETED",
-                        "reason": f"confirmed complete by {decision.source}",
+                        "reason": f"confirmed complete by {complete.source}",
                         "skipped": True,
                     }
                     if stage in {"report", "all"}:
-                        result["health"] = self._health(plan, ctype, options)
+                        result["health"] = self._health(plan, ctype, options, stage=stage)
                     results.append(result)
                     continue
-                spec["assessment"] = decision
-                if decision.status != "PENDING" or not pending:
-                    decision.check(ctype, domain, bundle["id"])
             if "host_image" in spec:
                 personality = self._host_personality(remote, personality)
                 if stage == "image":
@@ -905,33 +936,18 @@ class VcfUpgradeOrchestrator:
                     spec.get("options") or {},
                 )
                 remote = self._current_upgrade(spec, plan, remote, stage)
-                if not remote:
-                    decision = self._assess(spec, plan)
-                    decision.check(spec["type"], domain, plan["bundleId"])
-                    if decision.status == "COMPLETED":
-                        results.append(
-                            {
-                                "component": spec["name"],
-                                **plan,
-                                "status": "COMPLETED",
-                                "skipped": True,
-                            }
-                        )
-                        continue
             if validating:
                 complete = remote and remote.get("status") in SUCCESS_UPGRADE
                 if remote and "payload" in spec:
                     self.provider.validate_recovered_options(remote, spec["payload"])
                 if complete:
                     self._health(plan, spec["type"], spec.get("options") or {})
-                decision = spec.get("assessment")
                 results.append(
                     {
                         "component": spec["name"],
                         **plan,
                         "upgradeId": remote.get("id") if remote else None,
-                        "status": remote.get("status") if remote else decision.status,
-                        **({"source": decision.source} if decision else {}),
+                        "status": remote.get("status") if remote else "PLANNED",
                         "changed": bool(dry_run and not complete),
                         "dryRun": True,
                     }
@@ -978,9 +994,26 @@ class VcfUpgradeOrchestrator:
                 prepare_host_image=prepare_host_image,
             )
             results.extend(tail["data"]["sequence"])
+        if (
+            stage == "all"
+            and not dry_run
+            and not create_only
+            and any(spec["type"] == "HOST" for spec in scoped)
+        ):
+            combined = {spec["name"]: spec for spec in scoped if spec["type"] == "NSX"}
+            for result in results:
+                spec = combined.get(result["component"])
+                if spec and result.get("status") == "COMPLETED":
+                    self._completion(
+                        spec,
+                        result,
+                        history=bool(result.get("upgradeId")),
+                        required=True,
+                    )
+                    result["health"] = self._health(result, "NSX", spec["options"], stage="report")
         comment = f"VCF upgrade stage {stage}"
         if any(r.get("status") == "DEFERRED" for r in results):
-            comment += " (applicability deferred to server validation)"
+            comment += " (waiting for the SDDC Manager upgrade)"
         if all(r.get("reason") for r in results):
             comment = "VCF upgrade skipped for " + ", ".join(
                 f"{r['component']} ({r['reason']})" for r in results

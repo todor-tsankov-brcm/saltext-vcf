@@ -109,9 +109,6 @@ An unset value means the field is omitted; the server determines its behavior.
 | VCENTER | `vcenter_appliance_size`, `vcenter_appliance_storage_size` | unset | Target appliance and storage sizes. |
 | VCENTER | `vcenter_network_mode` | unset | Temporary network: `AUTOMATIC` or `STATIC`. |
 | VCENTER | `vcenter_temporary_ip`, `vcenter_temporary_subnet_mask`, `vcenter_temporary_gateway` | unset | IPv4 settings; all three are required for `STATIC`. |
-| NSX_T_MANAGER | `nsx_mp_upgrade` | `true` | Upgrade the management plane. |
-| NSX_T_MANAGER | `nsx_datapath_appliance_upgrade` | `false` | Upgrade datapath appliances. At least one of management plane and datapath must be enabled. |
-| NSX_T_MANAGER | `nsx_edge_only_upgrade` | `false` | Request Edge-only upgrade where the API supports it. |
 | NSX_T_MANAGER | `nsx_host_clusters_upgrade_parallel`, `nsx_edge_clusters_upgrade_parallel` | `false` | Upgrade the respective clusters in parallel. |
 | NSX_EDGE | `cluster_id` or `cluster_name` | unset | Select one Edge cluster by its SDDC Manager LCM resource ID or exact name in the selected domain. The ID takes precedence when both are supplied. |
 | HOST | `cluster_id` or `cluster_name`, `personality_id` or `personality_name` | unset | Select a cluster and an existing personality. IDs take precedence over names supplied at the same level. A selector in a `clusters` item replaces both forms from the entry `options`, and entry options replace both forms from shared options. Without a personality selector the formula prepares and imports an image. |
@@ -138,12 +135,53 @@ SDDC Manager 9.0 accepts `esx_enforce_hcl_validation` and rejects explicit
 `esx_silence_vsan_hcl_during_upgrade` values.
 Explicit quick-patch modes must be returned by SDDC Manager to resume a draft.
 
-For `NSX_EDGE`, the workflow selects the datapath phase and overrides the
-management-plane, datapath and Edge-only flags. Pass `options.cluster_name`
-on a Salt target representing one Edge cluster. The workflow resolves the name
-to the LCM resource ID and uses that ID for applicability, draft recovery and
-post-upgrade verification.
-Omit both selectors to upgrade all eligible Edge clusters in the domain.
+### NSX operation selection
+
+Add the NSX entries for your workflow to `saltext.vcf:vcf_upgrade:sequence`.
+Set `target_release` to the domain's VCF release and set each entry's
+`target_version` to the exact component version and build from the depot.
+
+For a combined upgrade, configure one NSX entry:
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    domain_name: example-workload-domain
+    target_release: "9.0.2.0"
+    sequence:
+      - type: NSX
+        target_version: "<exact NSX bundle version-build>"
+        schedule_for_later: false
+```
+
+The manager state runs the combined request. After ESXi, the Edge state verifies
+combined completion and the final NSX system version without submitting an upgrade.
+
+For a split upgrade, configure both NSX entries:
+
+```yaml
+saltext.vcf:
+  vcf_upgrade:
+    domain_name: example-workload-domain
+    target_release: "9.1.1.0"
+    sequence:
+      - type: NSX_T_MANAGER
+        target_version: "<exact NSX bundle version-build>"
+        schedule_for_later: false
+      - type: NSX_EDGE
+        target_version: "<same exact NSX bundle version-build>"
+        schedule_for_later: false
+```
+
+The manager state runs before vCenter and ESXi. Run the Edge state after ESXi.
+Omit Edge cluster selectors for domain-wide datapath and finalization, including
+on domains with zero Edges. Both states use the same pillar on a Salt minion with
+access to SDDC Manager.
+
+Add the vCenter and HOST entries with their own build targets to run the full
+workflow. With the formula in your file roots, use
+`salt-call state.apply vcf-upgrade.vcf-upgrade test=True` to preview. The
+individual NSX states are `vcf-upgrade.nsx-manager` and `vcf-upgrade.nsx-edge`.
 
 ## ESXi image configuration
 
@@ -190,8 +228,7 @@ Each component and explicitly listed HOST cluster runs as separate states,
 | Step | State function | What it does |
 |---|---|---|
 | `image` (HOST only) | `vcf_upgrade.host_image_imported` | Commits the vCenter image and imports it into SDDC Manager. Saves the returned personality ID for the upgrade draft. |
-| `validate` | `vcf_upgrade.component_validated` | Resolves the target and checks applicability. Refreshes the online catalog before bundle lookup when sync is enabled. |
-| `precheck` | `vcf_upgrade.component_prechecked` | Downloads the bundle, creates the draft and runs the prechecks. Never starts the upgrade. |
+| `precheck` | `vcf_upgrade.component_prechecked` | Resolves the target, refreshes the online catalog when enabled, downloads the bundle, creates the draft and runs SDDC Manager prechecks. Never starts the upgrade. |
 | `upgrade` | `vcf_upgrade.component_upgraded` | Executes the upgrade and waits for it to finish. Prechecks that have not passed are run first. |
 | `report` | `vcf_upgrade.component_reported` | Verifies the target version in the inventory. Fails if the component was not upgraded. |
 
@@ -206,13 +243,13 @@ Rerun the same state to resume. SDDC Manager supplies the current progress for e
 
 - skips a component that is not configured through `sequence` or `component_type`;
 - skips HCX, NSX or vCenter when SDDC Manager confirms the component is absent
-- checks current applicability for the selected bundle, NSX phase or ESXi cluster
+- lets SDDC Manager decide eligibility when it handles the native upgrade operations
 - resumes matching active upgrades and verifies completion against current server responses
 
-An invalid cluster selector fails validation. Equal inventory versions and historical
-success alone cannot confirm completion. A deferred validation needs a downloaded
-preview or server-side draft validation. A direct upgrade requires explicit server
-eligibility. Pending prerequisites and unresolved completion are reported to the caller.
+An invalid cluster selector fails before submission. Equal inventory versions and
+historical success alone cannot confirm completion. Salt test mode previews the
+target and matching work without creating a draft or running server prechecks.
+Pending prerequisites and unresolved completion are reported to the caller.
 
 For hosts, reruns look up the imported personality by its name derived from the domain,
 cluster and target. Resolve ambiguous upgrade or personality records in SDDC Manager.
